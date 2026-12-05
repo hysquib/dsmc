@@ -1,8 +1,13 @@
 import type { AppConfig } from './config.js';
 import { BridgeClient } from './bridgeClient.js';
 import { DeepSeekClient } from './deepseekClient.js';
+import { DiaryStore } from './diary.js';
 import { MemoryStore } from './memory.js';
 import {
+  buildCompressSystemPrompt,
+  buildCompressUserPrompt,
+  buildDiarySystemPrompt,
+  buildDiaryUserPrompt,
   buildPlannerSystemPrompt,
   buildPlannerUserPrompt,
   buildTacticalSystemPrompt,
@@ -12,6 +17,8 @@ import type {
   ActionResultEvent,
   BridgeMessage,
   ChatEvent,
+  CompressionResult,
+  DiaryDraft,
   GameEvent,
   StrategicPlan,
   TacticalDecision,
@@ -22,10 +29,13 @@ export class AutonomousAgent {
   private readonly bridge: BridgeClient;
   private readonly llm: DeepSeekClient;
   private readonly memory: MemoryStore;
+  private readonly diary: DiaryStore;
 
   private latestState: WorldState | null = null;
   private isThinking = false;
   private isPlanning = false;
+  private isWritingDiary = false;
+  private isCompressing = false;
   private pendingTrigger: string | null = null;
 
   private lastDecisionAt = 0;
@@ -33,11 +43,17 @@ export class AutonomousAgent {
   private lastChatSentAt = 0;
   private lastReflexAt = 0;
   private currentActionBusy = false;
+  private hadActivitySinceDiary = false;
+
+  // On-demand recalled diary (auto-expires after 2 tactical turns to keep context lean)
+  private recalledDiaryText: string | null = null;
+  private recalledDiaryTtl = 0;
 
   private loopTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly config: AppConfig) {
     this.memory = new MemoryStore(config.memoryPath);
+    this.diary = new DiaryStore(config.memoryPath);
     this.llm = new DeepSeekClient(config);
     this.bridge = new BridgeClient(
       config.bridgeWsUrl,
@@ -49,6 +65,10 @@ export class AutonomousAgent {
   public start(): void {
     console.log(`[Agent] Starting autonomous whale-girl DeepSeek (${this.config.botUsername})...`);
     console.log(`[Agent] Models: tactical=${this.config.chatModel}, planner=${this.config.reasonerModel}`);
+    console.log(
+      `[Agent] Token-saving timers: diary every ${Math.round(this.config.diaryIntervalMs / 60000)}m, ` +
+      `compress every ${Math.round(this.config.compressIntervalMs / 60000)}m`,
+    );
     this.bridge.connect();
 
     // Heartbeat loop ensures true autonomy without needing player chat to trigger!
@@ -133,15 +153,14 @@ export class AutonomousAgent {
     const text = ev.message.trim();
     if (!text) return;
 
-    // Ignore our own chat echo
     const lowerBot = this.config.botUsername.toLowerCase();
     if (ev.sender && ev.sender.toLowerCase() === lowerBot) return;
     if (text.toLowerCase().startsWith(`<${lowerBot}>`)) return;
 
     this.memory.addChat(ev.sender || '服务器', text);
+    this.hadActivitySinceDiary = true;
     console.log(`[Chat] ${ev.sender || 'Game'}: ${text}`);
 
-    // Wake up tactical brain when a real player speaks
     if (ev.subtype === 'player_chat' || text.includes('<')) {
       this.scheduleDecision(`收到玩家聊天消息: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
     }
@@ -152,6 +171,7 @@ export class AutonomousAgent {
 
     console.log(`[ActionResult] ${ev.action} -> ${ev.status}: ${ev.detail}`);
     this.currentActionBusy = false;
+    this.hadActivitySinceDiary = true;
     this.memory.attachResultToLastHistory(`${ev.status}: ${ev.detail}`);
 
     this.scheduleDecision(`上一步动作 ${ev.action} 结束(${ev.status}: ${ev.detail})，决定下一步`);
@@ -162,11 +182,13 @@ export class AutonomousAgent {
     if (ev.event === 'joined') {
       this.bridge.requestState();
     } else if (ev.event === 'damaged') {
+      this.hadActivitySinceDiary = true;
       this.scheduleDecision(`刚刚受到伤害(-${ev.amount ?? '?'} HP，当前剩余 ${ev.health ?? '?'} HP)`);
     } else if (ev.event === 'death') {
       this.memory.data.deathCount += 1;
       this.memory.addNote(`不幸阵亡了（累计第${this.memory.data.deathCount}次），下次要更小心！`);
       this.currentActionBusy = false;
+      this.hadActivitySinceDiary = true;
     } else if (ev.event === 'respawn') {
       this.bridge.requestState();
       this.scheduleDecision('刚刚复活重生，需要重新整理状态和物资');
@@ -181,7 +203,24 @@ export class AutonomousAgent {
 
     const now = Date.now();
 
-    // Periodic strategic planning with deepseek-reasoner
+    // 1. Hourly local diary summarization (keeps full text on disk, only outline in prompt)
+    if (
+      !this.isWritingDiary &&
+      this.hadActivitySinceDiary &&
+      now - this.memory.data.lastDiaryAt >= this.config.diaryIntervalMs
+    ) {
+      void this.runDiarySummary();
+    }
+
+    // 2. 2-hour working context compression (keeps prompt tokens flat forever)
+    if (
+      !this.isCompressing &&
+      now - this.memory.data.lastCompressAt >= this.config.compressIntervalMs
+    ) {
+      void this.runContextCompression();
+    }
+
+    // 3. Periodic strategic planning with deepseek-reasoner
     if (
       !this.isPlanning &&
       (this.lastPlanAt === 0
@@ -191,7 +230,7 @@ export class AutonomousAgent {
       void this.runStrategicPlanner(false);
     }
 
-    // Autonomous tactical check-in
+    // 4. Autonomous tactical check-in
     const elapsed = now - this.lastDecisionAt;
     const neededInterval = this.currentActionBusy
       ? this.config.busyCheckIntervalMs
@@ -213,6 +252,18 @@ export class AutonomousAgent {
     void this.runTacticalDecision(reason);
   }
 
+  private loadRecalledDiary(query: string): boolean {
+    const found = this.diary.readEntry(query);
+    if (!found) {
+      console.log(`[Diary] Recall miss for query="${query}"`);
+      return false;
+    }
+    this.recalledDiaryText = found.content;
+    this.recalledDiaryTtl = 2; // Keep in context for next 2 turns, then auto-release
+    console.log(`[Diary] Recalled ${found.outline.id} (${found.outline.title}) into temporary context.`);
+    return true;
+  }
+
   private async runTacticalDecision(reason: string): Promise<void> {
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self || !state.self.alive) return;
@@ -221,13 +272,31 @@ export class AutonomousAgent {
     this.lastDecisionAt = Date.now();
 
     try {
+      const outlines = this.diary.formatOutlinesForPrompt(15);
       const messages = [
         { role: 'system' as const, content: buildTacticalSystemPrompt(this.config) },
-        { role: 'user' as const, content: buildTacticalUserPrompt(state, this.memory.data, reason) },
+        {
+          role: 'user' as const,
+          content: buildTacticalUserPrompt(
+            state,
+            this.memory.data,
+            reason,
+            outlines,
+            this.recalledDiaryText,
+          ),
+        },
       ];
 
+      // Auto-expire temporary recalled diary after it has been seen
+      if (this.recalledDiaryTtl > 0) {
+        this.recalledDiaryTtl -= 1;
+        if (this.recalledDiaryTtl === 0) {
+          this.recalledDiaryText = null;
+        }
+      }
+
       const decision = await this.llm.completeJson<TacticalDecision>(this.config.chatModel, messages, {
-        maxTokens: 450,
+        maxTokens: 420,
         temperature: 0.75,
       });
 
@@ -236,10 +305,16 @@ export class AutonomousAgent {
         return;
       }
 
+      this.hadActivitySinceDiary = true;
       console.log(`[DeepSeek] thought="${decision.thought}" action=${decision.action} params=${JSON.stringify(decision.params ?? {})}`);
 
       if (decision.memoryNote) {
         this.memory.addNote(decision.memoryNote);
+      }
+
+      // Optional non-blocking diary recall for next turn
+      if (decision.recallDiary && decision.recallDiary.trim().length > 0) {
+        this.loadRecalledDiary(decision.recallDiary);
       }
 
       // Optional natural public chat (with anti-spam cooldown & strict no-command guard)
@@ -255,9 +330,22 @@ export class AutonomousAgent {
         }
       }
 
-      // Dispatch real-player survival action
       const actionName = decision.action.trim();
       const params = decision.params ?? {};
+
+      // Local-only action: recall_diary (does not need to go to mc-client)
+      if (actionName === 'recall_diary') {
+        const query = String(params.query ?? decision.recallDiary ?? '').trim();
+        const ok = query ? this.loadRecalledDiary(query) : false;
+        this.memory.addHistory(decision.thought || '', `recall_diary(${query})`);
+        this.memory.attachResultToLastHistory(ok ? 'loaded into context' : 'not found');
+        if (ok) {
+          this.pendingTrigger = `已调取日记 ${query} 的完整内容，请结合回忆决定下一步`;
+        }
+        return;
+      }
+
+      // Dispatch real-player survival action
       this.memory.addHistory(decision.thought || '', `${actionName}(${JSON.stringify(params)})`);
       this.currentActionBusy = actionName !== 'idle' && actionName !== 'stop';
       this.bridge.sendAction(actionName, params);
@@ -271,6 +359,61 @@ export class AutonomousAgent {
     }
   }
 
+  private async runDiarySummary(): Promise<void> {
+    this.isWritingDiary = true;
+    console.log('[Diary] Writing hourly local survival diary...');
+    try {
+      const messages = [
+        { role: 'system' as const, content: buildDiarySystemPrompt(this.config) },
+        { role: 'user' as const, content: buildDiaryUserPrompt(this.latestState, this.memory.data) },
+      ];
+      const draft = await this.llm.completeJson<DiaryDraft>(this.config.chatModel, messages, {
+        maxTokens: 500,
+        temperature: 0.7,
+      });
+      if (draft && draft.title && draft.content) {
+        const outline = this.diary.writeEntry(
+          draft.title,
+          Array.isArray(draft.keywords) ? draft.keywords : [],
+          draft.content,
+        );
+        this.memory.markDiarySaved();
+        this.hadActivitySinceDiary = false;
+        console.log(`[Diary] Saved ${outline.id}: ${outline.title} -> ${outline.file}`);
+      } else {
+        // Avoid retry storm if API failed; back off via timestamp
+        this.memory.markDiarySaved();
+      }
+    } finally {
+      this.isWritingDiary = false;
+    }
+  }
+
+  private async runContextCompression(): Promise<void> {
+    this.isCompressing = true;
+    console.log('[Memory] Running 2-hour context compression to save tokens...');
+    try {
+      const messages = [
+        { role: 'system' as const, content: buildCompressSystemPrompt() },
+        { role: 'user' as const, content: buildCompressUserPrompt(this.memory.data) },
+      ];
+      const result = await this.llm.completeJson<CompressionResult>(this.config.chatModel, messages, {
+        maxTokens: 450,
+        temperature: 0.3,
+      });
+      if (result && typeof result.digest === 'string') {
+        const coreNotes = Array.isArray(result.coreNotes) ? result.coreNotes : this.memory.data.notes.slice(-8);
+        this.memory.applyCompression(result.digest, coreNotes);
+        console.log(`[Memory] Compressed! digest="${this.memory.data.compressedDigest}" notes=${this.memory.data.notes.length}`);
+      } else {
+        // Fallback local trim even if API call fails
+        this.memory.applyCompression(this.memory.data.compressedDigest, this.memory.data.notes.slice(-8));
+      }
+    } finally {
+      this.isCompressing = false;
+    }
+  }
+
   private async runStrategicPlanner(force: boolean): Promise<void> {
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self) return;
@@ -281,13 +424,14 @@ export class AutonomousAgent {
     console.log(`[Planner] Running long-term survival planning with ${this.config.reasonerModel}...`);
 
     try {
+      const outlines = this.diary.formatOutlinesForPrompt(15);
       const messages = [
         { role: 'system' as const, content: buildPlannerSystemPrompt(this.config) },
-        { role: 'user' as const, content: buildPlannerUserPrompt(state, this.memory.data) },
+        { role: 'user' as const, content: buildPlannerUserPrompt(state, this.memory.data, outlines) },
       ];
 
       const plan = await this.llm.completeJson<StrategicPlan>(this.config.reasonerModel, messages, {
-        maxTokens: 1600,
+        maxTokens: 1400,
       });
 
       if (plan && plan.summary && Array.isArray(plan.steps) && plan.steps.length > 0) {

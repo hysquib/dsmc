@@ -18,10 +18,13 @@ export interface ChatRecord {
 export interface PersistedMemory {
   plan: StrategicPlan;
   homePos: Vec3 | null;
+  compressedDigest: string;
   notes: string[];
   recentHistory: HistoryEntry[];
   recentChat: ChatRecord[];
   deathCount: number;
+  lastDiaryAt: number;
+  lastCompressAt: number;
 }
 
 export class MemoryStore {
@@ -34,6 +37,7 @@ export class MemoryStore {
   }
 
   private load(): PersistedMemory {
+    const now = Date.now();
     try {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
@@ -44,10 +48,13 @@ export class MemoryStore {
             steps: ['收集原木并合成木板、工作台和木镐', '挖石头升级石镐石剑', '寻找动物或农作物准备大白饭/食物', '天黑前挖个临时庇护所或做床'],
           },
           homePos: parsed.homePos ?? null,
-          notes: Array.isArray(parsed.notes) ? parsed.notes.slice(-30) : [],
-          recentHistory: Array.isArray(parsed.recentHistory) ? parsed.recentHistory.slice(-15) : [],
-          recentChat: Array.isArray(parsed.recentChat) ? parsed.recentChat.slice(-12) : [],
+          compressedDigest: typeof parsed.compressedDigest === 'string' ? parsed.compressedDigest : '',
+          notes: Array.isArray(parsed.notes) ? parsed.notes.slice(-20) : [],
+          recentHistory: Array.isArray(parsed.recentHistory) ? parsed.recentHistory.slice(-12) : [],
+          recentChat: Array.isArray(parsed.recentChat) ? parsed.recentChat.slice(-10) : [],
           deathCount: typeof parsed.deathCount === 'number' ? parsed.deathCount : 0,
+          lastDiaryAt: typeof parsed.lastDiaryAt === 'number' ? parsed.lastDiaryAt : now,
+          lastCompressAt: typeof parsed.lastCompressAt === 'number' ? parsed.lastCompressAt : now,
         };
       }
     } catch (err) {
@@ -60,10 +67,13 @@ export class MemoryStore {
         steps: ['收集原木并合成木板、工作台和木镐', '挖石头升级石镐石剑', '寻找动物或农作物准备大白饭/食物', '天黑前挖个临时庇护所或做床'],
       },
       homePos: null,
+      compressedDigest: '',
       notes: [],
       recentHistory: [],
       recentChat: [],
       deathCount: 0,
+      lastDiaryAt: now,
+      lastCompressAt: now,
     };
   }
 
@@ -78,12 +88,12 @@ export class MemoryStore {
   }
 
   public addNote(note: string): void {
-    const clean = note.trim();
+    const clean = note.trim().slice(0, 80);
     if (!clean) return;
     if (this.data.notes[this.data.notes.length - 1] === clean) return;
     this.data.notes.push(clean);
-    if (this.data.notes.length > 30) {
-      this.data.notes = this.data.notes.slice(-30);
+    if (this.data.notes.length > 20) {
+      this.data.notes = this.data.notes.slice(-20);
     }
     this.save();
   }
@@ -91,12 +101,12 @@ export class MemoryStore {
   public addHistory(thought: string, action: string): HistoryEntry {
     const entry: HistoryEntry = {
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      thought: thought.slice(0, 120),
-      action,
+      thought: thought.slice(0, 90),
+      action: action.slice(0, 90),
     };
     this.data.recentHistory.push(entry);
-    if (this.data.recentHistory.length > 15) {
-      this.data.recentHistory = this.data.recentHistory.slice(-15);
+    if (this.data.recentHistory.length > 12) {
+      this.data.recentHistory = this.data.recentHistory.slice(-12);
     }
     this.save();
     return entry;
@@ -105,7 +115,7 @@ export class MemoryStore {
   public attachResultToLastHistory(result: string): void {
     const last = this.data.recentHistory[this.data.recentHistory.length - 1];
     if (last) {
-      last.result = result.slice(0, 140);
+      last.result = result.slice(0, 100);
       this.save();
     }
   }
@@ -114,10 +124,10 @@ export class MemoryStore {
     this.data.recentChat.push({
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       sender: sender || '系统',
-      message: message.slice(0, 200),
+      message: message.slice(0, 160),
     });
-    if (this.data.recentChat.length > 12) {
-      this.data.recentChat = this.data.recentChat.slice(-12);
+    if (this.data.recentChat.length > 10) {
+      this.data.recentChat = this.data.recentChat.slice(-10);
     }
     this.save();
   }
@@ -125,7 +135,7 @@ export class MemoryStore {
   public updatePlan(plan: StrategicPlan): void {
     this.data.plan = {
       summary: plan.summary,
-      steps: plan.steps.slice(0, 6),
+      steps: plan.steps.slice(0, 5),
     };
     if (plan.homePos) {
       this.data.homePos = plan.homePos;
@@ -133,6 +143,26 @@ export class MemoryStore {
     if (plan.memoryNote) {
       this.addNote(plan.memoryNote);
     }
+    this.save();
+  }
+
+  public markDiarySaved(): void {
+    this.data.lastDiaryAt = Date.now();
+    this.save();
+  }
+
+  /**
+   * 2-hour context compression: shrinks active notes/history/chat so prompt tokens stay flat forever.
+   */
+  public applyCompression(digest: string, coreNotes: string[]): void {
+    this.data.compressedDigest = digest.trim().slice(0, 240);
+    this.data.notes = coreNotes
+      .map((n) => n.trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 10);
+    this.data.recentHistory = this.data.recentHistory.slice(-3);
+    this.data.recentChat = this.data.recentChat.slice(-4);
+    this.data.lastCompressAt = Date.now();
     this.save();
   }
 }

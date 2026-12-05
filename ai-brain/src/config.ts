@@ -9,6 +9,8 @@ export interface AppConfig {
   decisionIntervalMs: number;
   busyCheckIntervalMs: number;
   plannerIntervalMs: number;
+  diaryIntervalMs: number;
+  compressIntervalMs: number;
   chatCooldownMs: number;
   memoryPath: string;
 }
@@ -35,6 +37,8 @@ export function loadConfig(): AppConfig {
     decisionIntervalMs: parseIntEnv('DECISION_INTERVAL_MS', 4500),
     busyCheckIntervalMs: parseIntEnv('BUSY_CHECK_INTERVAL_MS', 18000),
     plannerIntervalMs: parseIntEnv('PLANNER_INTERVAL_MS', 600000),
+    diaryIntervalMs: parseIntEnv('DIARY_INTERVAL_MS', 3600000),
+    compressIntervalMs: parseIntEnv('COMPRESS_INTERVAL_MS', 7200000),
     chatCooldownMs: parseIntEnv('CHAT_COOLDOWN_MS', 12000),
     memoryPath: process.env.MEMORY_PATH || '/data/memory/memory.json',
   };

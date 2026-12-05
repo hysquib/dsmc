@@ -118,6 +118,7 @@ export interface TacticalDecision {
   action: string;
   params?: Record<string, unknown>;
   memoryNote?: string;
+  recallDiary?: string;
 }
 
 export interface StrategicPlan {
@@ -125,4 +126,15 @@ export interface StrategicPlan {
   steps: string[];
   homePos?: Vec3 | null;
   memoryNote?: string;
+}
+
+export interface DiaryDraft {
+  title: string;
+  keywords: string[];
+  content: string;
+}
+
+export interface CompressionResult {
+  digest: string;
+  coreNotes: string[];
 }
