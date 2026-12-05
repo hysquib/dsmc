@@ -58,6 +58,7 @@ export class AutonomousAgent {
   private lastReflexAt = 0;
   private currentActionBusy = false;
   private consecutiveIdleCount = 0;
+  private consecutiveFailureCount = 0;
 
   // Event-driven notable activity counters (diary/compress/planner only fire when meaningful events happened!)
   private notableEventScore = 0;
@@ -188,11 +189,18 @@ export class AutonomousAgent {
       return;
     }
 
+    // Enforce minimum gap between non-urgent calls + exponential backoff on repeated action failures
+    const minGap = this.consecutiveFailureCount > 0
+      ? Math.min(25000, 4000 * Math.pow(2, Math.min(this.consecutiveFailureCount - 1, 3)))
+      : 4000;
+    const sinceLast = Date.now() - this.lastDecisionAt;
+    const delay = Math.max(COALESCE_WINDOW_MS, minGap - sinceLast);
+
     if (!this.coalesceTimer) {
       this.coalesceTimer = setTimeout(() => {
         this.coalesceTimer = null;
         this.flushQueuedEvents();
-      }, COALESCE_WINDOW_MS);
+      }, delay);
     }
   }
 
@@ -354,10 +362,14 @@ export class AutonomousAgent {
     if (ev.status === 'completed' && ev.action !== 'idle') {
       this.notableEventScore += 1;
       this.consecutiveIdleCount = 0;
+      this.consecutiveFailureCount = 0;
     }
 
     if (this.isSleeping) return;
     const isFailure = ev.status === 'failed' || ev.status === 'stuck' || ev.status === 'timeout';
+    if (isFailure) {
+      this.consecutiveFailureCount += 1;
+    }
     this.queueEvent(
       `动作${ev.status}:${ev.action}(${ev.detail.slice(0, 40)})`,
       isFailure ? 'action_issue' : 'action_done',

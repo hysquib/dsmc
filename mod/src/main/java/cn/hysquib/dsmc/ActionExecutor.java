@@ -18,6 +18,7 @@ import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.SwordItem;
 import net.minecraft.item.AxeItem;
+import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
 import net.minecraft.recipe.CraftingRecipe;
 import net.minecraft.recipe.Ingredient;
 import net.minecraft.recipe.RecipeEntry;
@@ -55,14 +56,19 @@ public class ActionExecutor {
     private int ticksElapsed = 0;
     private int maxTicks = 200;
 
-    // Stuck detection
+    // Stuck detection & smooth strafe recovery
     private Vec3d lastCheckPos = null;
     private int stuckTicks = 0;
+    private int unstickStrafeTicks = 0;
+    private boolean unstickStrafeRight = true;
 
     // Action-specific state
     private double targetX, targetY, targetZ;
     private double targetRadius = 1.8;
     private BlockPos miningPos = null;
+    private boolean mineStarted = false;
+    private float mineProgress = 0.0f;
+    private Direction mineFace = Direction.UP;
     private int gatherRemaining = 0;
     private int pickupWaitTicks = 0;
     private int initialFoodLevel = 20;
@@ -101,11 +107,15 @@ public class ActionExecutor {
         params = null;
         ticksElapsed = 0;
         stuckTicks = 0;
+        unstickStrafeTicks = 0;
         lastCheckPos = null;
         miningPos = null;
+        mineStarted = false;
+        mineProgress = 0.0f;
         gatherRemaining = 0;
         pickupWaitTicks = 0;
         craftStage = 0;
+        craftWaitTicks = 0;
         pendingRecipe = null;
         craftRemaining = 0;
     }
@@ -400,9 +410,6 @@ public class ActionExecutor {
         switch (actionType) {
             case "idle" -> {
                 PathHelper.releaseAllKeys(client);
-                if (ticksElapsed % 40 == 0) {
-                    player.setYaw(player.getYaw() + (random.nextFloat() - 0.5f) * 20f);
-                }
             }
             case "look_at" -> {
                 PathHelper.lookAt(player, targetX, targetY, targetZ, 20.0f);
@@ -434,6 +441,15 @@ public class ActionExecutor {
         if (horizDist <= targetRadius) {
             PathHelper.releaseMovementKeys(client);
             finish("completed", String.format("Arrived near (%.1f, %.1f, %.1f)", player.getX(), player.getY(), player.getZ()));
+            return;
+        }
+
+        if (unstickStrafeTicks > 0) {
+            unstickStrafeTicks--;
+            client.options.forwardKey.setPressed(true);
+            client.options.rightKey.setPressed(unstickStrafeRight);
+            client.options.leftKey.setPressed(!unstickStrafeRight);
+            client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
             return;
         }
 
@@ -483,6 +499,8 @@ public class ActionExecutor {
                 if ("gather".equals(actionType) && gatherRemaining > 0) {
                     String kw = getStr(params, "block", "log");
                     miningPos = findNearestBlock(player, world, kw, 16);
+                    mineStarted = false;
+                    mineProgress = 0.0f;
                     if (miningPos == null) {
                         PathHelper.releaseAllKeys(client);
                         finish("completed", "Gathered available blocks; no more nearby");
@@ -504,17 +522,32 @@ public class ActionExecutor {
 
         BlockState state = world.getBlockState(miningPos);
         if (state.isAir() || state.isOf(Blocks.WATER) || state.isOf(Blocks.LAVA)) {
-            if (client.interactionManager != null) client.interactionManager.cancelBlockBreaking();
+            mineStarted = false;
+            mineProgress = 0.0f;
             if ("gather".equals(actionType)) {
                 gatherRemaining--;
             }
-            pickupWaitTicks = 18;
+            pickupWaitTicks = 16;
             return;
         }
 
         Vec3d center = Vec3d.ofCenter(miningPos);
         double dist = player.getEyePos().distanceTo(center);
         if (dist > 4.2) {
+            if (mineStarted && player.networkHandler != null) {
+                player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                        PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, miningPos, mineFace));
+                mineStarted = false;
+                mineProgress = 0.0f;
+            }
+            if (unstickStrafeTicks > 0) {
+                unstickStrafeTicks--;
+                client.options.forwardKey.setPressed(true);
+                client.options.rightKey.setPressed(unstickStrafeRight);
+                client.options.leftKey.setPressed(!unstickStrafeRight);
+                client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
+                return;
+            }
             PathHelper.steerTowards(client, center.x, center.y, center.z, true);
             if (checkStuck(client, player)) {
                 PathHelper.releaseMovementKeys(client);
@@ -523,15 +556,47 @@ public class ActionExecutor {
             return;
         }
 
-        // In reach: stop moving, select best tool, look at block, break it
+        // In reach: stop moving, select best tool, look at block, break using real survival mining speed
+        // (Bypasses MinecraftClient.handleBlockBreaking(false) which cancels breaking when Xvfb cursor isn't locked!)
         PathHelper.releaseMovementKeys(client);
         selectBestToolForBlock(client, player, state);
         PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
 
-        Direction face = getBestFace(player.getEyePos(), miningPos);
-        if (client.interactionManager != null) {
-            client.interactionManager.updateBlockBreakingProgress(miningPos, face);
+        if (player.networkHandler == null) return;
+
+        if (!mineStarted) {
+            mineFace = getBestFace(player.getEyePos(), miningPos);
+            mineStarted = true;
+            mineProgress = 0.0f;
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, miningPos, mineFace));
             player.swingHand(Hand.MAIN_HAND);
+        }
+
+        float delta = state.calcBlockBreakingDelta(player, world, miningPos);
+        if (delta <= 0f) {
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, miningPos, mineFace));
+            mineStarted = false;
+            finish("failed", "Block is unbreakable: " + Registries.BLOCK.getId(state.getBlock()));
+            return;
+        }
+
+        mineProgress += delta;
+        player.swingHand(Hand.MAIN_HAND);
+
+        if (mineProgress >= 1.0f) {
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, miningPos, mineFace));
+            if (client.interactionManager != null) {
+                client.interactionManager.breakBlock(miningPos);
+            }
+            mineStarted = false;
+            mineProgress = 0.0f;
+            if ("gather".equals(actionType)) {
+                gatherRemaining--;
+            }
+            pickupWaitTicks = 16;
         }
     }
 
@@ -683,10 +748,20 @@ public class ActionExecutor {
 
         if (craftStage == 1) {
             craftWaitTicks++;
-            if (player.currentScreenHandler instanceof CraftingScreenHandler) {
-                craftStage = 2;
-                craftWaitTicks = 0;
-            } else if (craftWaitTicks > 30) {
+            if (player.currentScreenHandler instanceof CraftingScreenHandler ch) {
+                // Wait until server InventoryS2CPacket populates slots 10..45 (or 6 ticks elapsed)
+                boolean hasSyncedItems = false;
+                for (int s = 10; s < Math.min(46, ch.slots.size()); s++) {
+                    if (!ch.getSlot(s).getStack().isEmpty()) {
+                        hasSyncedItems = true;
+                        break;
+                    }
+                }
+                if (hasSyncedItems || craftWaitTicks >= 8) {
+                    craftStage = 2;
+                    craftWaitTicks = 0;
+                }
+            } else if (craftWaitTicks > 35) {
                 finish("failed", "Crafting table screen did not open");
             }
             return;
@@ -1133,18 +1208,19 @@ public class ActionExecutor {
             Vec3d now = player.getPos();
             if (lastCheckPos != null) {
                 double moved = Math.hypot(now.x - lastCheckPos.x, now.z - lastCheckPos.z);
-                if (moved < 0.2) {
+                if (moved < 0.25) {
                     stuckTicks += 20;
-                    // Try a jump + slight turn to unstick
+                    // Smooth sidestep + jump recovery instead of spinning yaw back and forth
+                    unstickStrafeTicks = 12;
+                    unstickStrafeRight = !unstickStrafeRight;
                     client.options.jumpKey.setPressed(true);
-                    player.setYaw(player.getYaw() + (random.nextBoolean() ? 35f : -35f));
                 } else {
                     stuckTicks = 0;
                 }
             }
             lastCheckPos = now;
         }
-        return stuckTicks >= 60;
+        return stuckTicks >= 80;
     }
 
     private void selectBestToolForBlock(MinecraftClient client, ClientPlayerEntity player, BlockState state) {
@@ -1248,12 +1324,13 @@ public class ActionExecutor {
         double bestDistSq = Double.MAX_VALUE;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                for (int dy = -4; dy <= 8; dy++) {
+                for (int dy = -2; dy <= 4; dy++) {
                     BlockPos pos = center.add(dx, dy, dz);
                     BlockState state = world.getBlockState(pos);
                     if (state.isAir()) continue;
                     String id = Registries.BLOCK.getId(state.getBlock()).toString().toLowerCase();
                     if (id.equals(kw) || id.equals("minecraft:" + kw) || id.contains(kw)) {
+                        if (!hasExposedFace(world, pos)) continue;
                         double d = center.getSquaredDistance(pos);
                         if (d < bestDistSq) {
                             bestDistSq = d;
@@ -1264,6 +1341,16 @@ public class ActionExecutor {
             }
         }
         return best;
+    }
+
+    private boolean hasExposedFace(ClientWorld world, BlockPos pos) {
+        for (Direction dir : Direction.values()) {
+            BlockPos n = pos.offset(dir);
+            if (world.getBlockState(n).getCollisionShape(world, n).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Entity findNearestHostile(ClientPlayerEntity player, ClientWorld world, double radius) {
