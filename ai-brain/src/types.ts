@@ -74,6 +74,17 @@ export interface NearbyBlock {
   dist: number;
 }
 
+export interface FlowerStoneState {
+  available?: boolean;
+  nearbyStone?: { id?: string; name?: string; x?: number; y?: number; z?: number; mine?: boolean; shared?: boolean } | null;
+  personalStones?: Array<{ id: string; name: string; dim: string; x: number; y: number; z: number }>;
+  publicStones?: Array<{ id: string; name: string; dim: string; x: number; y: number; z: number }>;
+  pendingRequests?: Array<{ token: string; from: string; type: string; remainingSeconds: number }>;
+  deathPoint?: { dim: string; x: number; y: number; z: number } | null;
+  markers?: Array<{ id: string; name: string; dim: string; x: number; z: number }>;
+  onlinePlayers?: Array<{ id: string; name: string; dim: string; x: number; z: number }>;
+}
+
 export interface WorldState {
   type: 'state';
   inWorld: boolean;
@@ -81,6 +92,7 @@ export interface WorldState {
   inventory?: InventoryItem[];
   nearbyEntities?: NearbyEntity[];
   nearbyBlocks?: NearbyBlock[];
+  flowerstone?: FlowerStoneState;
 }
 
 export interface ChatEvent {
@@ -100,9 +112,10 @@ export interface ActionResultEvent {
 
 export interface GameEvent {
   type: 'event';
-  event: 'joined' | 'disconnected' | 'death' | 'respawn' | 'damaged';
+  event: 'joined' | 'disconnected' | 'death' | 'respawn' | 'damaged' | 'flowerstone_request';
   amount?: number;
   health?: number;
+  request?: { token?: string; from?: string; type?: string; remainingSeconds?: number };
 }
 
 export type BridgeMessage =

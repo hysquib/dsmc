@@ -51,6 +51,10 @@ public class WorldPerception {
         root.add("inventory", captureInventory(player));
         root.add("nearbyEntities", captureEntities(player, world));
         root.add("nearbyBlocks", captureInterestingBlocks(player, world));
+        JsonObject fsState = FlowerStoneBridge.captureState();
+        if (fsState != null) {
+            root.add("flowerstone", fsState);
+        }
         return root;
     }
 

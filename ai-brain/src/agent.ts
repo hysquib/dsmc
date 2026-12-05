@@ -385,6 +385,17 @@ export class AutonomousAgent {
         this.queueEvent('复活重生', 'respawn', true);
         void this.runStrategicPlanner('respawn', true);
       }
+    } else if (ev.event === 'flowerstone_request') {
+      const from = ev.request?.from || '玩家';
+      const reqType = ev.request?.type === 'invite_me' ? '邀请你过去' : '想传送来找你';
+      this.lastGoalOrInteractionAt = Date.now();
+      this.notableEventScore += 2;
+      const tag = `花柠互传请求:${from}${reqType}`;
+      if (this.isSleeping) {
+        this.wakeUp(tag, 'flowerstone_request');
+      } else {
+        this.queueEvent(tag, 'flowerstone_request', true);
+      }
     }
   }
 

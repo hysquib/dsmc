@@ -124,7 +124,7 @@ public class ActionExecutor {
                 ? cmd.getAsJsonObject("params")
                 : new JsonObject();
 
-        // Instant actions that don't interrupt movement (e.g. chat, stop)
+        // Instant actions that don't interrupt movement (e.g. chat, stop, FlowerStone native packet actions)
         if ("chat".equals(act)) {
             handleChat(player, id, getStr(p, "message", ""));
             return;
@@ -132,6 +132,11 @@ public class ActionExecutor {
         if ("stop".equals(act)) {
             stop(client, "Stopped by AI");
             emitActionResult(id, "stop", "completed", "Stopped");
+            return;
+        }
+        if (act.startsWith("fs_")) {
+            FlowerStoneBridge.ActionOutcome outcome = FlowerStoneBridge.executeAction(act, p);
+            emitActionResult(id, act, outcome.status(), outcome.detail());
             return;
         }
 

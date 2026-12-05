@@ -47,6 +47,14 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 - use_item: 右键使用当前手持物品（如法杖/盾牌/弓）。params: { "ticks"?: 10 }
 - look_at: 看向某坐标。params: { "x": number, "y": number, "z": number }
 - recall_diary: 仅在需要立刻翻阅某篇日记再做决定时使用。params: { "query": "D001" 或 关键词 }
+- 花柠魔法石(FlowerStone)动作（仅正常玩家发包，无作弊）：
+  - fs_travel: 站在魔法石8格内传送到指定传送点。params: { "target": "传送点名称或UUID" }
+  - fs_rename_stone / fs_share_stone: 给附近8格内自己的魔法石改名或开关共享。params: { "name": "...", "icon"?: "✦" } / { "shared": true|false }
+  - fs_accept_tp / fs_deny_tp: 同意或拒绝收到的玩家互传请求。params: { "token"?: "..." }
+  - fs_goto_player / fs_invite_player: 向在线玩家发起「去找TA」或「邀请过来」互传请求。params: { "player": "玩家名" }
+  - fs_back: 花柠星图「返回上次位置」。params: {}
+  - fs_add_marker / fs_remove_marker: 在当前位置添加或删除星图标记。params: { "name": "...", "shared"?: false } / { "target": "标记名" }
+  - fs_nav_death: 开启指向最近死亡点的导航。params: {}
 - idle: 原地休息几秒。params: { "seconds": 2~8 }
 
 【输出格式】
@@ -211,6 +219,31 @@ export function buildTurnDeltaPrompt(
         .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
         .join(', ');
       if (blocksSummary) lines.push(`块:${blocksSummary}`);
+    }
+  }
+
+  const fs = state.flowerstone;
+  if (fs && fs.available) {
+    const fsParts: string[] = [];
+    if (fs.pendingRequests && fs.pendingRequests.length > 0) {
+      fsParts.push(
+        `待处理互传:${fs.pendingRequests.map((r) => `${r.from}(${r.type},剩${r.remainingSeconds}s)`).join(',')}`,
+      );
+    }
+    if (fs.nearbyStone) {
+      fsParts.push(`附近石碑:${fs.nearbyStone.name ?? '魔法石'}`);
+    }
+    if (!prev) {
+      const stones = [...(fs.personalStones ?? []), ...(fs.publicStones ?? [])].slice(0, 6);
+      if (stones.length > 0) {
+        fsParts.push(`传送点:${stones.map((s) => s.name).join('/')}`);
+      }
+      if (fs.deathPoint) {
+        fsParts.push(`死亡点:(${fs.deathPoint.x},${fs.deathPoint.y},${fs.deathPoint.z})`);
+      }
+    }
+    if (fsParts.length > 0) {
+      lines.push(`花柠:${fsParts.join(' | ')}`);
     }
   }
 

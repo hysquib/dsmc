@@ -43,10 +43,15 @@ public class DsmcBridgeMod implements ClientModInitializer {
         this.wsServer = new BridgeWsServer(wsPort, this::onWsMessage);
         this.wsServer.start();
 
+        FlowerStoneBridge.init(ev -> {
+            if (wsServer != null) wsServer.broadcastJson(ev);
+        });
+
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             disconnectTicks = 0;
             lastHealth = -1f;
             wasDead = false;
+            FlowerStoneBridge.requestSync();
             JsonObject ev = new JsonObject();
             ev.addProperty("type", "event");
             ev.addProperty("event", "joined");
