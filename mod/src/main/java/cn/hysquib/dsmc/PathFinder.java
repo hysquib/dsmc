@@ -23,9 +23,22 @@ import java.util.Set;
 /**
  * Bounded 3D voxel A* pathfinder for real-player survival movement in 1.21.1 Fabric.
  * Handles 1-block step-ups, up-to-3-block drops, wooden doors/fence gates, water avoidance,
- * fence/wall avoidance (collision height > 1.25), hazard avoidance, and no-corner-cutting diagonals.
+ * fence/wall avoidance (collision height > 1.25), hazard avoidance, no-corner-cutting diagonals,
+ * directed edge penalties, and explicit COMPLETE / PARTIAL / NONE path outcomes.
  */
 public class PathFinder {
+
+    public enum PathStatus {
+        COMPLETE,
+        PARTIAL,
+        NONE
+    }
+
+    public record PathResult(PathStatus status, List<BlockPos> waypoints) {
+        public boolean isEmpty() {
+            return waypoints == null || waypoints.isEmpty();
+        }
+    }
 
     private static final int[][] DIRS = {
             {1, 0}, {-1, 0}, {0, 1}, {0, -1},
@@ -48,6 +61,30 @@ public class PathFinder {
             this.h = h;
             this.f = g + h;
         }
+    }
+
+    public static long edgeKey(BlockPos from, BlockPos to) {
+        return from.asLong() * 31L ^ Long.rotateLeft(to.asLong(), 17);
+    }
+
+    public static double arrivalYTolerance(double stopRadius) {
+        return Math.max(2.0, stopRadius);
+    }
+
+    public static boolean isWithinArrival(
+            double px,
+            double py,
+            double pz,
+            double tx,
+            double ty,
+            double tz,
+            double stopRadius,
+            boolean checkY
+    ) {
+        double hDist = Math.hypot(px - tx, pz - tz);
+        if (hDist > stopRadius) return false;
+        if (!checkY) return true;
+        return Math.abs(py - ty) <= arrivalYTolerance(stopRadius);
     }
 
     public static boolean isHazard(ClientWorld world, BlockPos pos) {
@@ -135,16 +172,18 @@ public class PathFinder {
         return Double.NaN;
     }
 
-    public static List<BlockPos> findPath(
+    public static PathResult findPath(
             ClientWorld world,
             BlockPos rawStart,
             BlockPos rawGoal,
             double stopRadius,
+            boolean checkY,
             int maxNodes,
-            Set<BlockPos> penaltyBlocks
+            Set<BlockPos> penaltyBlocks,
+            Set<Long> penaltyEdges
     ) {
         if (world == null || rawStart == null || rawGoal == null) {
-            return Collections.emptyList();
+            return new PathResult(PathStatus.NONE, Collections.emptyList());
         }
 
         BlockPos startPos = rawStart;
@@ -165,7 +204,12 @@ public class PathFinder {
             }
         }
 
-        double startH = heuristic(startPos, rawGoal);
+        if (isWithinArrival(startPos.getX() + 0.5, startFloorY, startPos.getZ() + 0.5,
+                rawGoal.getX() + 0.5, rawGoal.getY(), rawGoal.getZ() + 0.5, stopRadius, checkY)) {
+            return new PathResult(PathStatus.COMPLETE, Collections.emptyList());
+        }
+
+        double startH = heuristic(startPos, rawGoal, checkY);
         Node startNode = new Node(startPos, startFloorY, null, 0.0, startH);
         Node bestFallback = startNode;
 
@@ -177,7 +221,6 @@ public class PathFinder {
         bestG.put(startPos.asLong(), 0.0);
 
         int expanded = 0;
-        double yTol = Math.max(2.5, stopRadius);
 
         while (!open.isEmpty() && expanded < maxNodes) {
             Node cur = open.poll();
@@ -190,8 +233,9 @@ public class PathFinder {
                 bestFallback = cur;
             }
 
-            if (horizDist(cur.pos, rawGoal) <= stopRadius && Math.abs(cur.pos.getY() - rawGoal.getY()) <= yTol) {
-                return reconstruct(cur);
+            if (isWithinArrival(cur.pos.getX() + 0.5, cur.floorY, cur.pos.getZ() + 0.5,
+                    rawGoal.getX() + 0.5, rawGoal.getY(), rawGoal.getZ() + 0.5, stopRadius, checkY)) {
+                return new PathResult(PathStatus.COMPLETE, reconstruct(cur));
             }
 
             int cx = cur.pos.getX();
@@ -255,6 +299,9 @@ public class PathFinder {
                     if (penaltyBlocks != null && penaltyBlocks.contains(cand)) {
                         stepCost += 15.0;
                     }
+                    if (penaltyEdges != null && penaltyEdges.contains(edgeKey(cur.pos, cand))) {
+                        stepCost += 25.0;
+                    }
 
                     double ng = cur.g + stepCost;
                     long nKey = cand.asLong();
@@ -264,27 +311,24 @@ public class PathFinder {
                     Double prevG = bestG.get(nKey);
                     if (prevG == null || ng < prevG) {
                         bestG.put(nKey, ng);
-                        open.add(new Node(cand, nFloorY, cur, ng, heuristic(cand, rawGoal)));
+                        open.add(new Node(cand, nFloorY, cur, ng, heuristic(cand, rawGoal, checkY)));
                     }
                     break; // examine only the highest standable surface at (nx, nz)
                 }
             }
         }
 
-        if (bestFallback != startNode) {
-            return reconstruct(bestFallback);
+        // Return PARTIAL only if it genuinely moves meaningfully closer to the goal; otherwise NONE!
+        if (bestFallback != startNode && bestFallback.h < startH - 0.5) {
+            return new PathResult(PathStatus.PARTIAL, reconstruct(bestFallback));
         }
-        return Collections.emptyList();
+        return new PathResult(PathStatus.NONE, Collections.emptyList());
     }
 
-    private static double horizDist(BlockPos a, BlockPos b) {
-        return Math.hypot(a.getX() - b.getX(), a.getZ() - b.getZ());
-    }
-
-    private static double heuristic(BlockPos a, BlockPos b) {
+    private static double heuristic(BlockPos a, BlockPos b, boolean checkY) {
         double dx = Math.abs(a.getX() - b.getX());
         double dz = Math.abs(a.getZ() - b.getZ());
-        double dy = Math.abs(a.getY() - b.getY());
+        double dy = checkY ? Math.abs(a.getY() - b.getY()) : 0.0;
         double diag = Math.min(dx, dz);
         double straight = Math.max(dx, dz) - diag;
         return (diag * 1.414 + straight + dy * 1.2) * 1.05;

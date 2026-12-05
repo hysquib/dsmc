@@ -35,10 +35,12 @@ import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 
 import java.util.Comparator;
 import java.util.HashSet;
@@ -122,18 +124,34 @@ public class ActionExecutor {
     private int stuckTicks = 0;
     private int unstickStrafeTicks = 0;
     private boolean unstickStrafeRight = true;
+    private double lastStuckGoalDist = Double.MAX_VALUE;
+    private int lastStuckPathIndex = -1;
+    private int noProgressChecks = 0;
 
     // A* pathfinding state
     private List<BlockPos> currentPath = null;
+    private PathFinder.PathStatus currentPathStatus = PathFinder.PathStatus.NONE;
     private int pathIndex = 0;
     private BlockPos lastPathGoal = null;
     private int repathTicks = 0;
+    private int consecutiveNoPathCount = 0;
     private final Set<BlockPos> localStuckPenalties = new HashSet<>();
+    private final Set<Long> localStuckEdges = new HashSet<>();
+
+    // Inline obstruction / low-ceiling clearing state (breaks 1-2 blocking natural blocks when trapped in caves/pockets)
+    private BlockPos clearBlockPos = null;
+    private Block clearExpectedBlock = null;
+    private boolean clearMineStarted = false;
+    private float clearMineProgress = 0.0f;
+    private Direction clearMineFace = Direction.UP;
+    private int clearVerifyTicks = 0;
+    private int clearedInActionCount = 0;
 
     // Action-specific state
     private double targetX, targetY, targetZ;
     private double targetRadius = 1.8;
     private BlockPos miningPos = null;
+    private BlockPos miningStandPos = null;
     private Block expectedBrokenBlock = null;
     private boolean mineStarted = false;
     private float mineProgress = 0.0f;
@@ -146,6 +164,9 @@ public class ActionExecutor {
     private int craftWaitTicks = 0;
     private RecipeEntry<CraftingRecipe> pendingRecipe = null;
     private int craftRemaining = 0;
+    private Vec3d lastFollowPos = null;
+    private String lastFollowDim = null;
+    private int followLostTicks = 0;
 
     public ActionExecutor(Consumer<JsonObject> eventEmitter) {
         this.eventEmitter = eventEmitter;
@@ -218,7 +239,11 @@ public class ActionExecutor {
         stuckTicks = 0;
         unstickStrafeTicks = 0;
         lastCheckPos = null;
+        lastStuckGoalDist = Double.MAX_VALUE;
+        lastStuckPathIndex = -1;
+        noProgressChecks = 0;
         miningPos = null;
+        miningStandPos = null;
         expectedBrokenBlock = null;
         mineStarted = false;
         mineProgress = 0.0f;
@@ -229,11 +254,23 @@ public class ActionExecutor {
         craftWaitTicks = 0;
         pendingRecipe = null;
         craftRemaining = 0;
+        lastFollowPos = null;
+        lastFollowDim = null;
+        followLostTicks = 0;
         currentPath = null;
+        currentPathStatus = PathFinder.PathStatus.NONE;
         pathIndex = 0;
         lastPathGoal = null;
         repathTicks = 0;
+        consecutiveNoPathCount = 0;
         localStuckPenalties.clear();
+        localStuckEdges.clear();
+        clearBlockPos = null;
+        clearExpectedBlock = null;
+        clearMineStarted = false;
+        clearMineProgress = 0.0f;
+        clearVerifyTicks = 0;
+        clearedInActionCount = 0;
     }
 
     public void startAction(MinecraftClient client, JsonObject cmd) {
@@ -546,6 +583,10 @@ public class ActionExecutor {
             return;
         }
 
+        if (!"idle".equals(actionType) && tickClearObstruction(client, player, world)) {
+            return;
+        }
+
         switch (actionType) {
             case "idle" -> {
                 PathHelper.releaseAllKeys(client);
@@ -575,27 +616,26 @@ public class ActionExecutor {
     }
 
     private void tickMove(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
-        double dx = targetX - player.getX();
-        double dz = targetZ - player.getZ();
-        double horizDist = Math.sqrt(dx * dx + dz * dz);
-        if (horizDist <= targetRadius) {
+        boolean checkY = "move_to".equals(actionType);
+        if (PathFinder.isWithinArrival(
+                player.getX(), player.getY(), player.getZ(),
+                targetX, targetY, targetZ, targetRadius, checkY)) {
             PathHelper.releaseMovementKeys(client);
             finish("completed", String.format("Arrived near (%.1f, %.1f, %.1f)", player.getX(), player.getY(), player.getZ()));
             return;
         }
 
-        if (unstickStrafeTicks > 0) {
-            unstickStrafeTicks--;
-            player.setYaw(player.getYaw() + (unstickStrafeRight ? 4.0f : -4.0f));
-            client.options.forwardKey.setPressed(true);
-            client.options.rightKey.setPressed(unstickStrafeRight);
-            client.options.leftKey.setPressed(!unstickStrafeRight);
-            client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
+        if (tickSafeUnstickStrafe(client, player, world)) {
             return;
         }
 
-        navigateTowards(client, player, world, targetX, targetY, targetZ, Math.max(1.2, targetRadius * 0.8), true);
-        if (checkStuck(client, player)) {
+        boolean ok = navigateTowards(client, player, world, targetX, targetY, targetZ, Math.max(1.2, targetRadius * 0.8), checkY, true);
+        if (!ok) {
+            PathHelper.releaseMovementKeys(client);
+            finish("stuck", "No walkable path toward target");
+            return;
+        }
+        if (checkStuck(client, player, world, targetX, targetY, targetZ)) {
             PathHelper.releaseMovementKeys(client);
             finish("stuck", "Got stuck while moving toward target");
         }
@@ -603,6 +643,7 @@ public class ActionExecutor {
 
     private void tickFollow(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
         String name = getStr(params, "playerName", "");
+        String curDim = world.getRegistryKey().getValue().toString();
         PlayerEntity target = null;
         for (PlayerEntity p : world.getPlayers()) {
             if (p == player) continue;
@@ -611,18 +652,35 @@ public class ActionExecutor {
                 break;
             }
         }
-        if (target == null) {
-            PathHelper.releaseMovementKeys(client);
-            finish("failed", "Player not visible nearby: " + name);
+        if (target != null) {
+            lastFollowPos = target.getPos();
+            lastFollowDim = curDim;
+            followLostTicks = 0;
+            double dist = player.distanceTo(target);
+            if (dist > targetRadius) {
+                navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), targetRadius, true, dist > 6.0);
+            } else {
+                PathHelper.releaseMovementKeys(client);
+                PathHelper.lookAt(player, target.getX(), target.getEyeY(), target.getZ(), 15.0f);
+            }
             return;
         }
-        double dist = player.distanceTo(target);
-        if (dist > targetRadius) {
-            navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), targetRadius, dist > 6.0);
-        } else {
-            PathHelper.releaseMovementKeys(client);
-            PathHelper.lookAt(player, target.getX(), target.getEyeY(), target.getZ(), 15.0f);
+
+        // Briefly retain last visible same-dimension position (up to 5s) when player temporarily leaves tracking range
+        if (lastFollowPos != null && curDim.equals(lastFollowDim) && followLostTicks < 100) {
+            followLostTicks++;
+            if (PathFinder.isWithinArrival(
+                    player.getX(), player.getY(), player.getZ(),
+                    lastFollowPos.x, lastFollowPos.y, lastFollowPos.z, targetRadius, true)) {
+                PathHelper.releaseMovementKeys(client);
+            } else {
+                navigateTowards(client, player, world, lastFollowPos.x, lastFollowPos.y, lastFollowPos.z, targetRadius, true, true);
+            }
+            return;
         }
+
+        PathHelper.releaseMovementKeys(client);
+        finish("failed", "Player not visible nearby: " + name);
     }
 
     private void tickMine(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
@@ -644,13 +702,14 @@ public class ActionExecutor {
             if (miningPos != null) {
                 double dist = player.getPos().distanceTo(Vec3d.ofCenter(miningPos));
                 if (dist > 1.2) {
-                    navigateTowards(client, player, world, miningPos.getX() + 0.5, miningPos.getY(), miningPos.getZ() + 0.5, 1.0, false);
+                    navigateTowards(client, player, world, miningPos.getX() + 0.5, miningPos.getY(), miningPos.getZ() + 0.5, 1.0, true, false);
                 } else {
                     PathHelper.releaseMovementKeys(client);
                 }
             }
             if (pickupWaitTicks == 0) {
                 expectedBrokenBlock = null;
+                miningStandPos = null;
                 if ("gather".equals(actionType) && gatherRemaining > 0) {
                     String kw = getStr(params, "block", "log");
                     miningPos = findNearestBlock(player, world, kw, 22);
@@ -660,6 +719,7 @@ public class ActionExecutor {
                     mineStarted = false;
                     mineProgress = 0.0f;
                     currentPath = null;
+                    consecutiveNoPathCount = 0;
                     if (miningPos == null) {
                         PathHelper.releaseAllKeys(client);
                         finish("completed", "Gathered available blocks; no more nearby");
@@ -692,33 +752,43 @@ public class ActionExecutor {
 
         Vec3d center = Vec3d.ofCenter(miningPos);
         double dist = player.getEyePos().distanceTo(center);
-        if (dist > 4.2) {
+        Direction visibleFace = (dist <= 4.35) ? getVisibleFaceToBlock(world, player, miningPos) : null;
+        if (dist > 4.2 || visibleFace == null) {
             if (mineStarted && player.networkHandler != null) {
                 player.networkHandler.sendPacket(new PlayerActionC2SPacket(
                         PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, miningPos, mineFace));
                 mineStarted = false;
                 mineProgress = 0.0f;
             }
-            if (unstickStrafeTicks > 0) {
-                unstickStrafeTicks--;
-                player.setYaw(player.getYaw() + (unstickStrafeRight ? 4.0f : -4.0f));
-                client.options.forwardKey.setPressed(true);
-                client.options.rightKey.setPressed(unstickStrafeRight);
-                client.options.leftKey.setPressed(!unstickStrafeRight);
-                client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
+            if (tickSafeUnstickStrafe(client, player, world)) {
                 return;
             }
-            navigateTowards(client, player, world, center.x, center.y, center.z, 1.6, true);
-            if (checkStuck(client, player)) {
+
+            // Pick a standable vantage cell with clear line-of-sight to miningPos
+            if (miningStandPos == null || ticksElapsed % 40 == 0) {
+                miningStandPos = findBestStandPosForBlock(world, player, miningPos);
+            }
+            double navX = miningStandPos != null ? (miningStandPos.getX() + 0.5) : center.x;
+            double navY = miningStandPos != null ? miningStandPos.getY() : center.y;
+            double navZ = miningStandPos != null ? (miningStandPos.getZ() + 0.5) : center.z;
+            double navStop = miningStandPos != null ? 0.9 : 1.6;
+
+            boolean ok = navigateTowards(client, player, world, navX, navY, navZ, navStop, true, true);
+            if (!ok) {
                 PathHelper.releaseMovementKeys(client);
                 markUnreachableBlock(miningPos);
-                finish("stuck", "Cannot reach block at " + miningPos.toShortString());
+                finish("stuck", "No walkable/visible path to block at " + miningPos.toShortString());
+                return;
+            }
+            if (checkStuck(client, player, world, navX, navY, navZ)) {
+                PathHelper.releaseMovementKeys(client);
+                markUnreachableBlock(miningPos);
+                finish("stuck", "Cannot reach or see block at " + miningPos.toShortString());
             }
             return;
         }
 
-        // In reach: stop moving, select best tool, look at block, break using real survival mining speed
-        // (Bypasses MinecraftClient.handleBlockBreaking(false) which cancels breaking when Xvfb cursor isn't locked!)
+        // In reach with confirmed line-of-sight: stop moving, select best tool, look at block, break with survival packets
         PathHelper.releaseMovementKeys(client);
         selectBestToolForBlock(client, player, state);
         PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
@@ -726,7 +796,7 @@ public class ActionExecutor {
         if (player.networkHandler == null) return;
 
         if (!mineStarted) {
-            mineFace = getBestFace(player.getEyePos(), miningPos);
+            mineFace = visibleFace;
             mineStarted = true;
             mineProgress = 0.0f;
             player.networkHandler.sendPacket(new PlayerActionC2SPacket(
@@ -802,7 +872,7 @@ public class ActionExecutor {
         PathHelper.lookAt(player, target.getX(), target.getBodyY(0.6), target.getZ(), 35.0f);
 
         if (dist > 3.1) {
-            navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), 2.6, true);
+            navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), 2.6, true, true);
         } else {
             PathHelper.releaseMovementKeys(client);
             if (player.getAttackCooldownProgress(0.5f) >= 0.9f && client.interactionManager != null) {
@@ -830,8 +900,8 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
-                if (checkStuck(client, player)) {
+                boolean ok = navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, true, false);
+                if (!ok || checkStuck(client, player, world, center.x, center.y, center.z)) {
                     PathHelper.releaseMovementKeys(client);
                     markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach block at " + miningPos.toShortString());
@@ -955,8 +1025,8 @@ public class ActionExecutor {
                     }
                     Vec3d center = Vec3d.ofCenter(tablePos);
                     if (player.getEyePos().distanceTo(center) > 4.2) {
-                        navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
-                        if (checkStuck(client, player)) {
+                        boolean ok = navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, true, false);
+                        if (!ok || checkStuck(client, player, world, center.x, center.y, center.z)) {
                             PathHelper.releaseMovementKeys(client);
                             markUnreachableBlock(tablePos);
                             finish("stuck", "Cannot reach crafting_table at " + tablePos.toShortString());
@@ -1180,8 +1250,8 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
-                if (checkStuck(client, player)) {
+                boolean ok = navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, true, false);
+                if (!ok || checkStuck(client, player, world, center.x, center.y, center.z)) {
                     PathHelper.releaseMovementKeys(client);
                     markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach furnace at " + miningPos.toShortString());
@@ -1266,8 +1336,8 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
-                if (checkStuck(client, player)) {
+                boolean ok = navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, true, false);
+                if (!ok || checkStuck(client, player, world, center.x, center.y, center.z)) {
                     PathHelper.releaseMovementKeys(client);
                     markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach container at " + miningPos.toShortString());
@@ -1343,7 +1413,7 @@ public class ActionExecutor {
         }
         drops.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(player)));
         Entity item = drops.get(0);
-        navigateTowards(client, player, world, item.getX(), item.getY(), item.getZ(), 0.8, true);
+        navigateTowards(client, player, world, item.getX(), item.getY(), item.getZ(), 0.8, true, true);
     }
 
     private void tickJump(MinecraftClient client, ClientPlayerEntity player) {
@@ -1359,6 +1429,16 @@ public class ActionExecutor {
 
     private void tickPillarUp(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
         PathHelper.releaseMovementKeys(client);
+        // Clear low ceiling overhead first so pillar_up never bonks its head forever inside a cave/tunnel!
+        BlockPos overhead = player.getBlockPos().up(2);
+        if (!world.getBlockState(overhead).getCollisionShape(world, overhead).isEmpty()) {
+            if (clearedInActionCount < 6 && isSafelyClearableBlock(player, world, overhead)) {
+                startClearingBlock(overhead);
+                return;
+            }
+            finish("failed", "Ceiling blocked above head at " + overhead.toShortString());
+            return;
+        }
         int blockSlot = findSolidBuildingBlockSlot(player);
         if (blockSlot < 0) {
             finish("failed", "No solid building blocks (cobblestone/dirt/planks) to pillar up");
@@ -1449,7 +1529,7 @@ public class ActionExecutor {
         }
     }
 
-    private void navigateTowards(
+    private boolean navigateTowards(
             MinecraftClient client,
             ClientPlayerEntity player,
             ClientWorld world,
@@ -1457,6 +1537,7 @@ public class ActionExecutor {
             double ty,
             double tz,
             double stopRadius,
+            boolean checkY,
             boolean sprint
     ) {
         repathTicks--;
@@ -1467,15 +1548,40 @@ public class ActionExecutor {
                         player.getX() - (currentPath.get(pathIndex).getX() + 0.5),
                         player.getZ() - (currentPath.get(pathIndex).getZ() + 0.5)) > 3.2;
         boolean goalMoved = lastPathGoal == null || !lastPathGoal.isWithinDistance(goalPos, 2.0);
+        boolean exhausted = currentPath == null || pathIndex >= currentPath.size();
 
-        if (currentPath == null || pathIndex >= currentPath.size()
-                || (goalMoved && repathTicks <= 0)
-                || repathTicks <= -40
-                || drifted) {
-            currentPath = PathFinder.findPath(world, player.getBlockPos(), goalPos, stopRadius, 1500, localStuckPenalties);
+        boolean shouldRepath;
+        if (currentPathStatus == PathFinder.PathStatus.NONE && exhausted) {
+            // Backoff on empty path so we don't thrash A* every tick
+            shouldRepath = repathTicks <= 0 || goalMoved;
+        } else {
+            shouldRepath = exhausted || (goalMoved && repathTicks <= 0) || repathTicks <= -40 || drifted;
+        }
+
+        if (shouldRepath) {
+            PathFinder.PathResult res = PathFinder.findPath(
+                    world, player.getBlockPos(), goalPos, stopRadius, checkY, 1500, localStuckPenalties, localStuckEdges);
+            currentPathStatus = res.status();
+            currentPath = res.waypoints();
             pathIndex = 0;
             lastPathGoal = goalPos;
-            repathTicks = 20;
+
+            if (currentPathStatus == PathFinder.PathStatus.NONE) {
+                PathHelper.releaseMovementKeys(client);
+                if (clearedInActionCount < 6) {
+                    BlockPos obs = findObstructionToClear(player, world, tx, ty, tz);
+                    if (obs != null) {
+                        startClearingBlock(obs);
+                        return true;
+                    }
+                }
+                consecutiveNoPathCount++;
+                repathTicks = Math.min(60, 20 * consecutiveNoPathCount);
+                return consecutiveNoPathCount < 2;
+            } else {
+                consecutiveNoPathCount = 0;
+                repathTicks = 20;
+            }
         }
 
         while (currentPath != null && pathIndex < currentPath.size()) {
@@ -1493,40 +1599,390 @@ public class ActionExecutor {
             double wpY = PathFinder.getStandableFloorY(world, wp);
             if (Double.isNaN(wpY)) wpY = wp.getY();
             PathHelper.steerTowards(client, wp.getX() + 0.5, wpY, wp.getZ() + 0.5, sprint);
-        } else {
-            PathHelper.steerTowards(client, tx, ty, tz, sprint);
+            return true;
         }
+
+        // Only walk directly to final coordinate if A* confirmed COMPLETE arrival within stopRadius;
+        // NEVER blindly walk into walls or ravines on NONE/PARTIAL!
+        if (currentPathStatus == PathFinder.PathStatus.COMPLETE) {
+            if (!PathFinder.isWithinArrival(player.getX(), player.getY(), player.getZ(), tx, ty, tz, stopRadius, checkY)) {
+                PathHelper.steerTowards(client, tx, ty, tz, sprint);
+            } else {
+                PathHelper.releaseMovementKeys(client);
+            }
+            return true;
+        }
+
+        PathHelper.releaseMovementKeys(client);
+        return consecutiveNoPathCount < 2;
     }
 
-    private boolean checkStuck(MinecraftClient client, ClientPlayerEntity player) {
+    private boolean checkStuck(
+            MinecraftClient client,
+            ClientPlayerEntity player,
+            ClientWorld world,
+            double goalX,
+            double goalY,
+            double goalZ
+    ) {
         if (ticksElapsed % 20 == 0) {
             Vec3d now = player.getPos();
+            double goalDist = Math.hypot(goalX - now.x, goalZ - now.z) + Math.abs(goalY - now.y);
+            boolean madePathProgress = (pathIndex > lastStuckPathIndex) || (goalDist < lastStuckGoalDist - 0.25);
+
             if (lastCheckPos != null) {
-                double moved = Math.hypot(now.x - lastCheckPos.x, now.z - lastCheckPos.z);
-                if (moved < 0.25) {
+                double moved3d = Math.hypot(now.x - lastCheckPos.x, now.z - lastCheckPos.z)
+                        + Math.abs(now.y - lastCheckPos.y);
+                if (madePathProgress) {
+                    noProgressChecks = 0;
+                } else {
+                    noProgressChecks++;
+                }
+
+                boolean stalled = (moved3d < 0.25) || (noProgressChecks >= 2);
+                if (stalled) {
                     stuckTicks += 20;
-                    // Penalize the blocked cell ahead and force immediate A* re-path around the obstacle
-                    double rad = Math.toRadians(player.getYaw());
-                    BlockPos ahead = BlockPos.ofFloored(
-                            player.getX() - Math.sin(rad) * 0.9,
-                            player.getY(),
-                            player.getZ() + Math.cos(rad) * 0.9);
-                    localStuckPenalties.add(ahead.toImmutable());
+
+                    // Penalize the specific failed directed edge (current cell -> next waypoint)
+                    BlockPos curCell = player.getBlockPos();
+                    if (currentPath != null && pathIndex < currentPath.size()) {
+                        BlockPos nextWp = currentPath.get(pathIndex);
+                        localStuckEdges.add(PathFinder.edgeKey(curCell, nextWp));
+                        localStuckPenalties.add(nextWp.toImmutable());
+                    } else {
+                        double rad = Math.toRadians(player.getYaw());
+                        BlockPos ahead = BlockPos.ofFloored(
+                                player.getX() - Math.sin(rad) * 0.9,
+                                player.getY(),
+                                player.getZ() + Math.cos(rad) * 0.9);
+                        localStuckEdges.add(PathFinder.edgeKey(curCell, ahead));
+                        localStuckPenalties.add(ahead.toImmutable());
+                    }
                     currentPath = null;
                     repathTicks = 0;
 
-                    unstickStrafeTicks = 18;
+                    // After 2s stuck, try clearing a blocking low ceiling or 1-block tunnel wall before strafing/giving up!
+                    if (stuckTicks >= 40 && clearedInActionCount < 6) {
+                        BlockPos obs = findObstructionToClear(player, world, goalX, goalY, goalZ);
+                        if (obs != null) {
+                            startClearingBlock(obs);
+                            lastCheckPos = now;
+                            lastStuckGoalDist = goalDist;
+                            lastStuckPathIndex = pathIndex;
+                            return false;
+                        }
+                    }
+
                     if (stuckTicks == 60) {
                         unstickStrafeRight = !unstickStrafeRight;
                     }
-                    client.options.jumpKey.setPressed(true);
+                    if (isSafeStrafeStep(world, player, unstickStrafeRight)) {
+                        unstickStrafeTicks = 14;
+                    } else if (isSafeStrafeStep(world, player, !unstickStrafeRight)) {
+                        unstickStrafeRight = !unstickStrafeRight;
+                        unstickStrafeTicks = 14;
+                    }
                 } else {
                     stuckTicks = 0;
                 }
             }
             lastCheckPos = now;
+            lastStuckGoalDist = goalDist;
+            lastStuckPathIndex = pathIndex;
         }
         return stuckTicks >= 100;
+    }
+
+    private boolean isSafeStrafeStep(ClientWorld world, ClientPlayerEntity player, boolean right) {
+        double rad = Math.toRadians(player.getYaw());
+        double fwdX = -Math.sin(rad);
+        double fwdZ = Math.cos(rad);
+        double sideX = right ? -fwdZ : fwdZ;
+        double sideZ = right ? fwdX : -fwdX;
+        BlockPos cand = BlockPos.ofFloored(player.getX() + sideX * 0.85, player.getY(), player.getZ() + sideZ * 0.85);
+        return !Double.isNaN(PathFinder.getStandableFloorY(world, cand))
+                || !Double.isNaN(PathFinder.getStandableFloorY(world, cand.down()));
+    }
+
+    private boolean tickSafeUnstickStrafe(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        if (unstickStrafeTicks <= 0) return false;
+        if (!isSafeStrafeStep(world, player, unstickStrafeRight)) {
+            unstickStrafeTicks = 0;
+            PathHelper.releaseMovementKeys(client);
+            return false;
+        }
+        unstickStrafeTicks--;
+        player.setYaw(player.getYaw() + (unstickStrafeRight ? 4.0f : -4.0f));
+        client.options.forwardKey.setPressed(true);
+        client.options.rightKey.setPressed(unstickStrafeRight);
+        client.options.leftKey.setPressed(!unstickStrafeRight);
+        boolean headClear = world.getBlockState(player.getBlockPos().up(2))
+                .getCollisionShape(world, player.getBlockPos().up(2)).isEmpty();
+        client.options.jumpKey.setPressed((player.isOnGround() && headClear) || PathHelper.isInFluidHazard(player));
+        return true;
+    }
+
+    private void startClearingBlock(BlockPos pos) {
+        this.clearBlockPos = pos.toImmutable();
+        this.clearExpectedBlock = null;
+        this.clearMineStarted = false;
+        this.clearMineProgress = 0.0f;
+        this.clearVerifyTicks = 0;
+        this.unstickStrafeTicks = 0;
+    }
+
+    private boolean tickClearObstruction(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        if (clearBlockPos == null) return false;
+
+        if (clearVerifyTicks > 0) {
+            clearVerifyTicks--;
+            PathHelper.releaseMovementKeys(client);
+            if (clearVerifyTicks == 0) {
+                BlockState after = world.getBlockState(clearBlockPos);
+                if (!after.isAir() && clearExpectedBlock != null && after.isOf(clearExpectedBlock)) {
+                    markProtectedBlock(clearBlockPos);
+                } else {
+                    clearedInActionCount++;
+                    stuckTicks = 0;
+                    noProgressChecks = 0;
+                    consecutiveNoPathCount = 0;
+                    currentPath = null;
+                    repathTicks = 0;
+                    localStuckPenalties.clear();
+                    localStuckEdges.clear();
+                }
+                clearBlockPos = null;
+                clearExpectedBlock = null;
+                clearMineStarted = false;
+                clearMineProgress = 0.0f;
+            }
+            return true;
+        }
+
+        BlockState state = world.getBlockState(clearBlockPos);
+        if (state.isAir() || state.getCollisionShape(world, clearBlockPos).isEmpty()) {
+            clearBlockPos = null;
+            clearMineStarted = false;
+            clearMineProgress = 0.0f;
+            currentPath = null;
+            repathTicks = 0;
+            return false;
+        }
+
+        Vec3d center = Vec3d.ofCenter(clearBlockPos);
+        if (player.getEyePos().distanceTo(center) > 4.4) {
+            clearBlockPos = null;
+            clearMineStarted = false;
+            clearMineProgress = 0.0f;
+            return false;
+        }
+
+        PathHelper.releaseMovementKeys(client);
+        selectBestToolForBlock(client, player, state);
+        PathHelper.lookAt(player, center.x, center.y, center.z, 45.0f);
+
+        if (player.networkHandler == null) return true;
+
+        if (!clearMineStarted) {
+            clearMineFace = getBestFace(player.getEyePos(), clearBlockPos);
+            clearMineStarted = true;
+            clearMineProgress = 0.0f;
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, clearBlockPos, clearMineFace));
+            player.swingHand(Hand.MAIN_HAND);
+        }
+
+        float delta = state.calcBlockBreakingDelta(player, world, clearBlockPos);
+        if (delta <= 0.005f) {
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.ABORT_DESTROY_BLOCK, clearBlockPos, clearMineFace));
+            clearBlockPos = null;
+            clearMineStarted = false;
+            clearMineProgress = 0.0f;
+            return false;
+        }
+
+        clearMineProgress += delta;
+        player.swingHand(Hand.MAIN_HAND);
+        if (clearMineProgress >= 1.0f) {
+            clearExpectedBlock = state.getBlock();
+            player.networkHandler.sendPacket(new PlayerActionC2SPacket(
+                    PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, clearBlockPos, clearMineFace));
+            if (client.interactionManager != null) {
+                client.interactionManager.breakBlock(clearBlockPos);
+            }
+            clearMineStarted = false;
+            clearMineProgress = 0.0f;
+            clearVerifyTicks = 8;
+        }
+        return true;
+    }
+
+    private BlockPos findObstructionToClear(
+            ClientPlayerEntity player,
+            ClientWorld world,
+            double goalX,
+            double goalY,
+            double goalZ
+    ) {
+        BlockPos feet = player.getBlockPos();
+        double dx = goalX - player.getX();
+        double dz = goalZ - player.getZ();
+        double len = Math.hypot(dx, dz);
+        double ux, uz;
+        if (len > 0.25) {
+            ux = dx / len;
+            uz = dz / len;
+        } else {
+            double rad = Math.toRadians(player.getYaw());
+            ux = -Math.sin(rad);
+            uz = Math.cos(rad);
+        }
+
+        BlockPos ahead = BlockPos.ofFloored(player.getX() + ux * 0.95, player.getY(), player.getZ() + uz * 0.95);
+        BlockPos overhead = feet.up(2);
+
+        // Priority 1: Low 2-high ceiling directly above head blocking jump-up out of a cave/pocket!
+        if (isSafelyClearableBlock(player, world, overhead)) {
+            boolean aheadIsStep = !world.getBlockState(ahead).getCollisionShape(world, ahead).isEmpty();
+            boolean anyCardinalStepUp = false;
+            for (Direction d : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
+                BlockPos n = feet.offset(d);
+                if (!world.getBlockState(n).getCollisionShape(world, n).isEmpty()
+                        && world.getBlockState(n.up()).getCollisionShape(world, n.up()).isEmpty()) {
+                    anyCardinalStepUp = true;
+                    break;
+                }
+            }
+            if (aheadIsStep || goalY > player.getY() + 0.4 || anyCardinalStepUp) {
+                return overhead;
+            }
+        }
+
+        // Priority 2: Low overhang above the 1-block step ahead
+        if (!world.getBlockState(ahead).getCollisionShape(world, ahead).isEmpty()
+                && world.getBlockState(ahead.up()).getCollisionShape(world, ahead.up()).isEmpty()
+                && isSafelyClearableBlock(player, world, ahead.up(2))) {
+            return ahead.up(2);
+        }
+
+        // Priority 3: Solid block at head/eye level directly ahead
+        if (isSafelyClearableBlock(player, world, ahead.up())) {
+            return ahead.up();
+        }
+
+        // Priority 4: Solid block at feet level directly ahead
+        if (isSafelyClearableBlock(player, world, ahead)) {
+            return ahead;
+        }
+
+        // Priority 5: Trapped in a pocket with a clearable ceiling
+        if (isSafelyClearableBlock(player, world, overhead)) {
+            return overhead;
+        }
+        return null;
+    }
+
+    private boolean isSafelyClearableBlock(ClientPlayerEntity player, ClientWorld world, BlockPos pos) {
+        if (pos == null || isProtectedBlock(pos)) return false;
+        if (player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > 4.2) return false;
+        BlockState state = world.getBlockState(pos);
+        if (state.isAir() || state.getCollisionShape(world, pos).isEmpty()) return false;
+        if (state.isOf(Blocks.WATER) || state.isOf(Blocks.LAVA) || state.isOf(Blocks.BEDROCK)) return false;
+
+        String id = Registries.BLOCK.getId(state.getBlock()).toString().toLowerCase();
+        if (!id.startsWith("minecraft:")) return false; // Never break modded utility blocks (e.g. FlowerStone)
+        String p = id.substring("minecraft:".length());
+
+        // Only break common natural terrain/tunnel blocks; never chests, beds, workstations, portals, or player builds
+        boolean allowed = p.equals("stone") || p.equals("cobblestone") || p.equals("deepslate")
+                || p.equals("cobbled_deepslate") || p.equals("andesite") || p.equals("diorite")
+                || p.equals("granite") || p.equals("tuff") || p.equals("dirt") || p.equals("grass_block")
+                || p.equals("coarse_dirt") || p.equals("podzol") || p.equals("gravel") || p.equals("sand")
+                || p.equals("red_sand") || p.equals("sandstone") || p.equals("clay") || p.equals("mud")
+                || p.equals("netherrack") || p.equals("snow_block") || p.equals("ice")
+                || p.equals("dripstone_block") || p.equals("calcite") || p.endsWith("_leaves")
+                || p.endsWith("_ore") || p.endsWith("_log");
+        if (!allowed) return false;
+
+        // Require at least ~5s break speed with best tool in inventory (don't punch stone bare-handed)
+        return getBestMiningDelta(player, world, pos, state) >= 0.01f;
+    }
+
+    private float getBestMiningDelta(ClientPlayerEntity player, ClientWorld world, BlockPos pos, BlockState state) {
+        int savedSlot = player.getInventory().selectedSlot;
+        float best = state.calcBlockBreakingDelta(player, world, pos);
+        for (int i = 0; i < 9; i++) {
+            player.getInventory().selectedSlot = i;
+            float d = state.calcBlockBreakingDelta(player, world, pos);
+            if (d > best) best = d;
+        }
+        player.getInventory().selectedSlot = savedSlot;
+        if (best >= 0.01f) return best;
+
+        // Also check main inventory slots 9..35 since selectBestToolForBlock swaps them to hotbar
+        float hardness = state.getHardness(world, pos);
+        if (hardness > 0f && hardness <= 4.5f) {
+            for (int i = 9; i < 36; i++) {
+                ItemStack s = player.getInventory().main.get(i);
+                if (!s.isEmpty() && s.getMiningSpeedMultiplier(state) >= 2.0f) {
+                    return Math.max(best, s.getMiningSpeedMultiplier(state) / (hardness * 30.0f));
+                }
+            }
+        }
+        return best;
+    }
+
+    private Direction getVisibleFaceToBlock(ClientWorld world, ClientPlayerEntity player, BlockPos targetPos) {
+        return getVisibleFaceFromEye(world, player, player.getEyePos(), targetPos);
+    }
+
+    private Direction getVisibleFaceFromEye(ClientWorld world, ClientPlayerEntity player, Vec3d eye, BlockPos targetPos) {
+        Vec3d center = Vec3d.ofCenter(targetPos);
+        if (eye.distanceTo(center) > 4.35) return null;
+
+        // Check center first, then each face center facing toward the eye
+        BlockHitResult centerHit = world.raycast(new RaycastContext(
+                eye, center, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, player));
+        if (centerHit.getType() == HitResult.Type.BLOCK && centerHit.getBlockPos().equals(targetPos)) {
+            return centerHit.getSide();
+        }
+
+        for (Direction face : Direction.values()) {
+            Vec3d facePt = center.add(face.getOffsetX() * 0.49, face.getOffsetY() * 0.49, face.getOffsetZ() * 0.49);
+            if (eye.distanceTo(facePt) > 4.35) continue;
+            BlockHitResult hit = world.raycast(new RaycastContext(
+                    eye, facePt, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, player));
+            if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(targetPos)) {
+                return hit.getSide();
+            }
+        }
+        return null;
+    }
+
+    private BlockPos findBestStandPosForBlock(ClientWorld world, ClientPlayerEntity player, BlockPos targetPos) {
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    BlockPos cand = targetPos.add(dx, dy, dz);
+                    if (cand.equals(targetPos)) continue;
+                    double floorY = PathFinder.getStandableFloorY(world, cand);
+                    if (Double.isNaN(floorY)) continue;
+                    Vec3d candEye = new Vec3d(cand.getX() + 0.5, floorY + 1.62, cand.getZ() + 0.5);
+                    if (getVisibleFaceFromEye(world, player, candEye, targetPos) == null) continue;
+                    double distToPlayer = player.getPos().squaredDistanceTo(cand.getX() + 0.5, floorY, cand.getZ() + 0.5);
+                    double distToTarget = cand.getSquaredDistance(targetPos);
+                    double score = distToPlayer + distToTarget * 0.35;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = cand.toImmutable();
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     private void selectBestToolForBlock(MinecraftClient client, ClientPlayerEntity player, BlockState state) {

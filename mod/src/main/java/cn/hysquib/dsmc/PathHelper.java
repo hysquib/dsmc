@@ -137,10 +137,12 @@ public class PathHelper {
         client.options.sprintKey.setPressed(sprint && player.getHungerManager().getFoodLevel() > 6 && !inFluid);
 
         boolean needJump = false;
+        BlockPos playerFeet = player.getBlockPos();
+        boolean headRoomToJump = world.getBlockState(playerFeet.up(2)).getCollisionShape(world, playerFeet.up(2)).isEmpty();
         if (inFluid) {
             // Always tread water / swim upward and hop onto shoreline blocks
             needJump = true;
-        } else if (player.isOnGround()) {
+        } else if (player.isOnGround() && headRoomToJump) {
             // 1. Proactive look-ahead at 0.65m and 1.15m for jumpable <= 1.25m steps (excludes 1.5m fences/walls!)
             if (shouldStepJump(world, nearAhead) || shouldStepJump(world, farAhead)) {
                 needJump = true;
@@ -155,8 +157,11 @@ public class PathHelper {
             }
         }
 
-        // Wall/fence slide deflection when blocked by non-jumpable barrier (2-block wall, tree trunk, 1.5m fence)
-        boolean slideWall = !inFluid && player.horizontalCollision && !needJump;
+        // Wall/fence slide deflection when blocked by non-jumpable barrier (only if right side isn't also a wall)
+        BlockPos rightPos = BlockPos.ofFloored(player.getX() - fwdZ * 0.8, player.getY(), player.getZ() + fwdX * 0.8);
+        boolean rightClear = world.getBlockState(rightPos).getCollisionShape(world, rightPos).isEmpty()
+                && world.getBlockState(rightPos.up()).getCollisionShape(world, rightPos.up()).isEmpty();
+        boolean slideWall = !inFluid && player.horizontalCollision && !needJump && rightClear;
         client.options.rightKey.setPressed(slideWall);
         client.options.jumpKey.setPressed(needJump);
     }

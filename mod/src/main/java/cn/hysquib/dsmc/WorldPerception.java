@@ -220,16 +220,26 @@ public class WorldPerception {
         int px = player.getBlockX();
         int py = player.getBlockY();
         int pz = player.getBlockZ();
+        boolean lowCeiling = !world.getBlockState(new BlockPos(px, py + 2, pz))
+                .getCollisionShape(world, new BlockPos(px, py + 2, pz)).isEmpty();
 
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < labels.length; i++) {
+            BlockPos adjFeet = new BlockPos(px + dirX[i], py, pz + dirZ[i]);
+            BlockPos adjHead = adjFeet.up();
+            BlockPos adjAbove = adjFeet.up(2);
+            boolean adjFeetBlocked = !world.getBlockState(adjFeet).getCollisionShape(world, adjFeet).isEmpty();
+            boolean adjHeadBlocked = !world.getBlockState(adjHead).getCollisionShape(world, adjHead).isEmpty();
+            boolean adjAboveBlocked = !world.getBlockState(adjAbove).getCollisionShape(world, adjAbove).isEmpty();
+            boolean immediateWall = adjHeadBlocked || (adjFeetBlocked && (adjAboveBlocked || lowCeiling));
+
             String nearRes = probeColumn(world, px + dirX[i] * nearStep[i], py, pz + dirZ[i] * nearStep[i]);
             String farRes = probeColumn(world, px + dirX[i] * farStep[i], py, pz + dirZ[i] * farStep[i]);
 
             String desc;
             if ("LAVA".equals(nearRes) || "LAVA".equals(farRes)) {
                 desc = "岩浆!";
-            } else if ("WALL".equals(nearRes)) {
+            } else if (immediateWall || "WALL".equals(nearRes)) {
                 desc = "墙堵";
             } else if ("PIT".equals(nearRes) || "PIT".equals(farRes)) {
                 desc = "深坑";
@@ -242,6 +252,9 @@ public class WorldPerception {
             }
             if (i > 0) sb.append(' ');
             sb.append(labels[i]).append(':').append(desc);
+        }
+        if (lowCeiling) {
+            sb.append(" 顶:矮(头顶有方块)");
         }
         return sb.toString();
     }
