@@ -6,3 +6,4 @@ mod/build/
 mod/run/
 *.log
 .DS_Store
+__pycache__/
