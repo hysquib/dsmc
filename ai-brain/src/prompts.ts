@@ -1,6 +1,19 @@
 import type { AppConfig } from './config.js';
-import type { PersistedMemory } from './memory.js';
+import type { Landmark, PersistedMemory } from './memory.js';
 import type { ActiveGoal, WorldState } from './types.js';
+
+export function compassFromDelta(dx: number, dz: number): string {
+  if (Math.abs(dx) < 0.01 && Math.abs(dz) < 0.01) return '原地';
+  const deg = (Math.atan2(dz, dx) * 180) / Math.PI;
+  if (deg >= -22.5 && deg < 22.5) return '东E';
+  if (deg >= 22.5 && deg < 67.5) return '东南SE';
+  if (deg >= 67.5 && deg < 112.5) return '南S';
+  if (deg >= 112.5 && deg < 157.5) return '西南SW';
+  if (deg >= 157.5 || deg < -157.5) return '西W';
+  if (deg >= -157.5 && deg < -112.5) return '西北NW';
+  if (deg >= -112.5 && deg < -67.5) return '北N';
+  return '东北NE';
+}
 
 /**
  * 100% STATIC system prompt (never changes across turns -> always hits DeepSeek KV Prefix Cache).
@@ -25,6 +38,7 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
    - 只有背包或世界状态里真的出现目标成品/数量达标时，才可标记 goalUpdate.status = "done"；
    - 血量>15 且饱食>15 即为健康状态，专注推进具体可验证的小目标（如“合成石镐”“挖6个煤”“激活花柠魔法石”），不要空想大而空的建筑任务；
    - 若提示保护区或 SPAWN_PROTECTED（出生点/领地无法破坏或放置方块），必须先用 explore {"direction":"AWAY_SPAWN","distance":30} 离开保护区再采集或放方块；存取箱子请用 take_items / store_items。
+7. 空间方向与昼夜感知：坐标方向固定为 北N(-Z)、南S(+Z)、东E(+X)、西W(-X)。状态里的「朝」是你面朝方向，「视」是准星正前方的方块/实体，「周」是周围8个方向的地形（墙堵/深坑/水域/平畅，卡住时往平畅方向走），「远地标」是你记住的工作台/箱子/床/魔法石位置。看到「傍晚快天黑」或「入夜(可睡觉)」要及时回基地/找床睡觉或进屋点亮火把，地下/黑夜注意光亮防刷怪。
 
 【行为对照示例（必须严格遵守）】
 - 玩家说「我去矿洞了」（告知去向，未叫你跟随）→ chat:"注意安全呀！挖到好东西给小鲸鱼看看~", action:"keep_current"（不打断自己当前的活）
@@ -36,7 +50,7 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 - gather: 寻找并采集附近同类方块。params: { "block": "log" | "stone" | "coal_ore" | "iron_ore" | "wheat" | 具体方块关键词, "count": 1~6 }
 - mine_block: 挖掘指定坐标方块。params: { "x": int, "y": int, "z": int }
 - place_block: 放置背包里的方块。params: { "item": "crafting_table" | "cobblestone" | "torch" | ..., "x"?: int, "y"?: int, "z"?: int }
-- craft: 合成物品（支持原版和模组配方，3x3配方需附近8格内有工作台）。params: { "item": "oak_planks" | "stick" | "crafting_table" | "wooden_pickaxe" | "stone_pickaxe" | "bread" | ..., "count": 1~8 }
+- craft: 合成物品（支持原版和模组配方，3x3配方需附近20格内有工作台）。params: { "item": "oak_planks" | "stick" | "crafting_table" | "wooden_pickaxe" | "stone_pickaxe" | "bread" | ..., "count": 1~8 }
 - smelt: 使用附近熔炉/烟熏炉烧炼或取出成品（烤肉/烧铁矿/烧木炭）。params: { "input"?: "raw_iron" | "raw_beef" | "potato" | ..., "fuel"?: "coal" | "planks" | ... }
 - eat_food: 吃背包里最好的食物回复饱食度。params: { "item"?: "bread" | ... }
 - sleep_in_bed: 寻找附近床睡觉跳过夜晚并设重生点。params: {}
@@ -88,6 +102,9 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
  */
 export function buildSessionAnchorPrompt(memory: PersistedMemory, diaryOutlines: string): string {
   const homeStr = memory.homePos ? `(${memory.homePos.x},${memory.homePos.y},${memory.homePos.z})` : '未定居';
+  const landmarksStr = (memory.landmarks ?? []).slice(0, 8)
+    .map((l) => `${l.label}(${l.x},${l.y},${l.z})`)
+    .join('、') || '暂无';
   const notesSummary = memory.notes.slice(-8).join('；') || '暂无';
   const digestLine = memory.compressedDigest ? `\n前情摘要: ${memory.compressedDigest}` : '';
   const goalLine = memory.currentGoal
@@ -97,7 +114,8 @@ export function buildSessionAnchorPrompt(memory: PersistedMemory, diaryOutlines:
   return `【本轮会话背景（固定锚点）】
 当前目标(Goal): ${goalLine}
 长期规划: ${memory.plan.summary} (${memory.plan.steps.join(' -> ')})
-家坐标: ${homeStr} | 核心记忆: ${notesSummary}${digestLine}
+家坐标: ${homeStr} | 已知地标: ${landmarksStr}
+核心记忆: ${notesSummary}${digestLine}
 
 【本地日记大纲（仅大纲，需要回忆时用 recallDiary 调取全文）】
 ${diaryOutlines}
@@ -110,13 +128,19 @@ export interface SnapshotBaseline {
   y: number;
   z: number;
   biome: string;
+  facing: string;
   isDay: boolean;
+  dayPhase: string;
+  envLocation: string;
   isRaining: boolean;
   health: number;
   food: number;
   heldItem: string;
   invCounts: Record<string, number>;
   goalText: string;
+  blockSig: string;
+  lastBlockScanPos: { x: number; y: number; z: number };
+  lastSurroundingsPos: { x: number; y: number; z: number };
 }
 
 export function extractSnapshotBaseline(state: WorldState, currentGoal: ActiveGoal | null): SnapshotBaseline {
@@ -126,26 +150,42 @@ export function extractSnapshotBaseline(state: WorldState, currentGoal: ActiveGo
     const key = i.id.replace('minecraft:', '');
     invCounts[key] = (invCounts[key] ?? 0) + i.count;
   }
+  const rad = ((self.yaw ?? 0) * Math.PI) / 180;
+  const facing = self.facing ?? compassFromDelta(-Math.sin(rad), Math.cos(rad));
+  const x = Math.round(self.pos.x);
+  const y = Math.round(self.pos.y);
+  const z = Math.round(self.pos.z);
+  const blockSig = (state.nearbyBlocks ?? [])
+    .slice(0, 8)
+    .map((b) => `${b.id.replace('minecraft:', '')}@${b.x},${b.y},${b.z}`)
+    .join('|');
+
   return {
-    x: Math.round(self.pos.x),
-    y: Math.round(self.pos.y),
-    z: Math.round(self.pos.z),
+    x,
+    y,
+    z,
     biome: self.biome.replace('minecraft:', ''),
+    facing,
     isDay: self.isDay,
+    dayPhase: self.dayPhase ?? (self.isDay ? '白天' : '夜晚'),
+    envLocation: self.envLocation ?? '露天',
     isRaining: self.isRaining,
     health: self.health,
     food: self.food,
     heldItem: self.heldItem.replace('minecraft:', ''),
     invCounts,
     goalText: currentGoal ? `${currentGoal.title}(${currentGoal.progress})` : '无',
+    blockSig,
+    lastBlockScanPos: { x, y, z },
+    lastSurroundingsPos: { x, y, z },
   };
 }
 
 /**
- * AltoClef/Voyager-style state-driven next-step hint derived strictly from real inventory & nearby blocks.
+ * AltoClef/Voyager-style state-driven next-step hint derived strictly from real inventory, nearby blocks, and landmarks.
  * Skips steps automatically if the player already owns a tool or was gifted materials mid-way!
  */
-export function deriveSurvivalHint(state: WorldState): string | null {
+export function deriveSurvivalHint(state: WorldState, landmarks: Landmark[] = []): string | null {
   if (state.self?.spawnProtected) {
     return '当前在出生点保护区无法挖掘/放置方块，请立即 explore {"direction":"AWAY_SPAWN","distance":30} 走出保护区';
   }
@@ -175,28 +215,73 @@ export function deriveSurvivalHint(state: WorldState): string | null {
   }
 
   const nearbyBlocks = state.nearbyBlocks ?? [];
-  const hasTableNearby = nearbyBlocks.some((b) => b.id.includes('crafting_table') && b.dist <= 8);
-  const hasFurnaceNearby = nearbyBlocks.some((b) => (b.id.includes('furnace') || b.id.includes('smoker')) && b.dist <= 8);
+  const hasTableNearby = nearbyBlocks.some((b) => b.id.includes('crafting_table') && b.dist <= 20);
+  const hasFurnaceNearby = nearbyBlocks.some((b) => (b.id.includes('furnace') || b.id.includes('smoker')) && b.dist <= 20);
+  const dim = state.self?.dimension || 'minecraft:overworld';
+  const rememberedTable = (!hasTableNearby && state.self)
+    ? landmarks.find(
+      (l) =>
+        l.kind === 'crafting_table' &&
+        l.dimension === dim &&
+        Math.hypot(state.self!.pos.x - l.x, state.self!.pos.z - l.z) <= 80,
+    )
+    : undefined;
 
   if (!hasStoneOrBetterPick) {
     if (hasCobble >= 3 && hasSticks >= 2 && hasTableNearby) return '已有圆石+木棍+工作台，可直接 craft stone_pickaxe';
+    if (hasCobble >= 3 && hasSticks >= 2 && rememberedTable && !hasCraftingTableInInv) {
+      return `已有圆石+木棍，可 move_to 回到已知工作台(${rememberedTable.x},${rememberedTable.y},${rememberedTable.z}) 合成 stone_pickaxe`;
+    }
     if (hasCobble >= 3 && hasPlanks >= 2 && hasSticks < 2) return '已有圆石和木板，先 craft stick 再合成石镐';
     if (hasCraftingTableInInv && !hasTableNearby) return '包里有工作台，先 place_block crafting_table';
     if (hasWoodPick && hasCobble < 3) return '已有木镐，去 gather stone 凑3个圆石升石镐';
     if (hasPlanks >= 3 && hasSticks >= 2 && hasTableNearby && !hasWoodPick) return '材料齐了，先 craft wooden_pickaxe';
-    if (hasPlanks >= 4 && !hasTableNearby && !hasCraftingTableInInv) return '先 craft crafting_table';
+    if (hasPlanks >= 3 && hasSticks >= 2 && rememberedTable && !hasWoodPick && !hasCraftingTableInInv) {
+      return `材料齐了，可 move_to 回到已知工作台(${rememberedTable.x},${rememberedTable.y},${rememberedTable.z}) 合成 wooden_pickaxe`;
+    }
+    if (hasPlanks >= 4 && !hasTableNearby && !hasCraftingTableInInv && !rememberedTable) return '先 craft crafting_table';
     if (hasLog >= 1 && hasPlanks < 4) return '先用原木 craft planks';
     if (hasLog === 0 && hasPlanks === 0 && !hasWoodPick) return '空手开局：先 gather log 砍树';
   } else {
+    if (state.self?.canSleep) {
+      const hasBedNearby = nearbyBlocks.some((b) => b.id.endsWith('_bed') && b.dist <= 24);
+      const hostileVeryClose = (state.nearbyEntities ?? []).some((e) => e.category === 'hostile' && e.dist <= 8);
+      if (hasBedNearby && !hostileVeryClose) {
+        return '入夜且附近有床，可 sleep_in_bed 睡觉跳过黑夜并设重生点';
+      }
+    }
     if (hasRawIron > 0 && hasFurnaceNearby) return '附近有熔炉，可 smelt raw_iron 烧铁锭';
   }
   return null;
 }
 
+function formatDistantLandmarks(state: WorldState, landmarks: Landmark[]): string | null {
+  if (!state.self || landmarks.length === 0) return null;
+  const self = state.self;
+  const dim = self.dimension || 'minecraft:overworld';
+  const distant = landmarks
+    .filter((l) => l.dimension === dim)
+    .map((l) => {
+      const dist = Math.hypot(l.x - self.pos.x, l.y - self.pos.y, l.z - self.pos.z);
+      return { lm: l, dist };
+    })
+    .filter((item) => item.dist > 16 && item.dist <= 250)
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 5);
+
+  if (distant.length === 0) return null;
+  return distant
+    .map(({ lm, dist }) => {
+      const dir = compassFromDelta(lm.x - self.pos.x, lm.z - self.pos.z);
+      return `${lm.label}(${dir} ${Math.round(dist)}m@${lm.x},${lm.y},${lm.z})`;
+    })
+    .join(', ');
+}
+
 /**
  * Turn 0 of a new session: sends full compact snapshot.
- * Turn 1..N: sends ONLY changes (inventory diff, movement/HP/food diff, players/hostiles, new chats)
- * so uncached input stays ~40-90 tokens and KV Prefix Cache hit rate reaches 90%+!
+ * Turn 1..N: sends ONLY changes (inventory diff, movement/HP/food/time/light diff, entities w/ bearings+coords,
+ * cumulative block scan & failure refreshes, distant landmarks) so uncached input stays tiny and KV Prefix Cache stays ~90%+!
  */
 export function buildTurnDeltaPrompt(
   state: WorldState,
@@ -205,49 +290,90 @@ export function buildTurnDeltaPrompt(
   newChatLines: string[],
   recalledDiaryText: string | null,
   prev: SnapshotBaseline | null,
+  landmarks: Landmark[] = [],
 ): { text: string; baseline: SnapshotBaseline } {
   const self = state.self!;
   const curr = extractSnapshotBaseline(state, currentGoal);
   const lines: string[] = [`触发:${triggerSummary}`];
 
+  const formatEntities = (items: NonNullable<WorldState['nearbyEntities']>) =>
+    items
+      .map((e) => {
+        const dir = e.dir ?? compassFromDelta(e.x - self.pos.x, e.z - self.pos.z);
+        return `${e.category[0]}:${e.name}(id=${e.id},${dir} ${e.dist}m@${Math.round(e.x)},${Math.round(e.y)},${Math.round(e.z)})`;
+      })
+      .join(', ');
+
+  const formatBlocks = (items: NonNullable<WorldState['nearbyBlocks']>) =>
+    items
+      .map((b) => {
+        const dir = b.dir ?? compassFromDelta(b.x + 0.5 - self.pos.x, b.z + 0.5 - self.pos.z);
+        return `${b.id.replace('minecraft:', '')}x${b.count}(${dir} ${b.dist}m@${b.x},${b.y},${b.z})`;
+      })
+      .join(', ');
+
   if (!prev) {
     // Full compact snapshot for Turn 0 of a fresh session
-    const timePhase = curr.isDay ? '白' : '夜';
     const invSummary = Object.entries(curr.invCounts)
       .slice(0, 20)
       .map(([k, v]) => `${k}x${v}`)
       .join(',') || '空';
-    const entitiesSummary = (state.nearbyEntities ?? [])
-      .slice(0, 8)
-      .map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`)
-      .join(', ') || '无';
-    const blocksSummary = (state.nearbyBlocks ?? [])
-      .slice(0, 10)
-      .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
-      .join(', ') || '无';
+    const entitiesSummary = formatEntities((state.nearbyEntities ?? []).slice(0, 8)) || '无';
+    const blocksSummary = formatBlocks((state.nearbyBlocks ?? []).slice(0, 10)) || '无';
 
     lines.push(`目标:${curr.goalText}`);
+    const lightTag = `光${self.lightLevel}${self.blockLight !== undefined ? `/火${self.blockLight}` : ''}`;
     lines.push(
-      `态:(${curr.x},${curr.y},${curr.z}) ${curr.biome} ${timePhase}${curr.isRaining ? '雨' : ''} ` +
+      `态:(${curr.x},${curr.y},${curr.z}) ${curr.biome} 朝:${curr.facing}${self.lookingAt ? ` 视:${self.lookingAt}` : ''} ` +
+      `时:${curr.dayPhase}(${curr.envLocation},${lightTag}${curr.isRaining ? ',雨' : ''}) ` +
       `HP${curr.health}/${self.maxHealth} 食${curr.food}/20 手:${curr.heldItem} 动:${self.currentAction}` +
       `${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}${self.spawnProtected ? ' [保护区!]' : ''}`,
     );
+    if (self.surroundings) {
+      lines.push(`周:${self.surroundings}`);
+    }
     lines.push(`包:${invSummary}`);
     lines.push(`体:${entitiesSummary}`);
     lines.push(`块:${blocksSummary}`);
-    const hint = deriveSurvivalHint(state);
+    const distantStr = formatDistantLandmarks(state, landmarks);
+    if (distantStr) {
+      lines.push(`远地标:${distantStr}`);
+    }
+    const hint = deriveSurvivalHint(state, landmarks);
     if (hint) lines.push(`提示:${hint}`);
   } else {
-    // True delta mode: only emit fields that actually changed or represent danger/targets
+    // True delta mode with cumulative block/surroundings scan anchors so slow walks NEVER become blind
+    const isIssueTrigger =
+      triggerSummary.includes('动作failed') ||
+      triggerSummary.includes('动作stuck') ||
+      triggerSummary.includes('动作timeout') ||
+      triggerSummary.includes('脱险') ||
+      triggerSummary.includes('复活');
+
     if (curr.goalText !== prev.goalText) {
       lines.push(`目标:${curr.goalText}`);
     }
 
-    const moved = Math.hypot(curr.x - prev.x, curr.z - prev.z) + Math.abs(curr.y - prev.y);
+    const movedFromPrev = Math.hypot(curr.x - prev.x, curr.z - prev.z) + Math.abs(curr.y - prev.y);
+    const movedFromBlockScan =
+      Math.hypot(curr.x - prev.lastBlockScanPos.x, curr.z - prev.lastBlockScanPos.z) +
+      Math.abs(curr.y - prev.lastBlockScanPos.y);
+    const movedFromSurroundings =
+      Math.hypot(curr.x - prev.lastSurroundingsPos.x, curr.z - prev.lastSurroundingsPos.z) +
+      Math.abs(curr.y - prev.lastSurroundingsPos.y);
+
     const stateParts: string[] = [];
-    if (moved >= 2) stateParts.push(`(${curr.x},${curr.y},${curr.z})`);
+    if (movedFromPrev >= 2) stateParts.push(`(${curr.x},${curr.y},${curr.z})`);
     if (curr.biome !== prev.biome) stateParts.push(curr.biome);
-    if (curr.isDay !== prev.isDay) stateParts.push(curr.isDay ? '天亮了' : '天黑了');
+    if (curr.dayPhase !== prev.dayPhase || curr.isDay !== prev.isDay) stateParts.push(`时:${curr.dayPhase}`);
+    if (curr.envLocation !== prev.envLocation) {
+      stateParts.push(`环:${curr.envLocation}(光${self.lightLevel})`);
+    } else if (self.lightLevel <= 7 && (!curr.isDay || curr.envLocation !== '露天')) {
+      stateParts.push(`暗(光${self.lightLevel})`);
+    }
+    if (movedFromPrev >= 4 || isIssueTrigger) {
+      stateParts.push(`朝:${curr.facing}${self.lookingAt ? ` 视:${self.lookingAt}` : ''}`);
+    }
     if (curr.isRaining !== prev.isRaining) stateParts.push(curr.isRaining ? '下雨' : '雨停');
     if (curr.health !== prev.health || curr.health <= 12) stateParts.push(`HP${curr.health}`);
     if (curr.food !== prev.food || curr.food <= 14) stateParts.push(`食${curr.food}`);
@@ -269,25 +395,43 @@ export function buildTurnDeltaPrompt(
     }
     if (invDiffs.length > 0) {
       lines.push(`包变:${invDiffs.slice(0, 12).join(',')}`);
-      const hint = deriveSurvivalHint(state);
+    }
+    if (invDiffs.length > 0 || isIssueTrigger || curr.dayPhase !== prev.dayPhase) {
+      const hint = deriveSurvivalHint(state, landmarks);
       if (hint) lines.push(`提示:${hint}`);
     }
 
-    // Only report players, hostiles, and close items/passive targets
+    // Report players, hostiles, and close items/passive targets with bearings & coordinates
     const importantEntities = (state.nearbyEntities ?? [])
       .filter((e) => e.category === 'player' || e.category === 'hostile' || (e.category === 'item' && e.dist <= 10) || e.dist <= 8)
       .slice(0, 6);
     if (importantEntities.length > 0) {
-      lines.push(`体:${importantEntities.map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`).join(', ')}`);
+      lines.push(`体:${formatEntities(importantEntities)}`);
     }
 
-    // Only refresh nearby blocks if she moved noticeably (>= 6 blocks)
-    if (moved >= 6) {
-      const blocksSummary = (state.nearbyBlocks ?? [])
-        .slice(0, 8)
-        .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
-        .join(', ');
-      if (blocksSummary) lines.push(`块:${blocksSummary}`);
+    // Refresh nearby blocks whenever accumulated movement from last block scan >= 6m, block layout changed, or action had issues
+    if (movedFromBlockScan >= 6 || curr.blockSig !== prev.blockSig || isIssueTrigger) {
+      const blocksSummary = formatBlocks((state.nearbyBlocks ?? []).slice(0, 10));
+      if (blocksSummary) {
+        lines.push(`块:${blocksSummary}`);
+      } else if (curr.blockSig !== prev.blockSig || isIssueTrigger) {
+        lines.push('块:无');
+      }
+    } else {
+      curr.lastBlockScanPos = prev.lastBlockScanPos;
+    }
+
+    if (self.surroundings && (movedFromSurroundings >= 8 || isIssueTrigger)) {
+      lines.push(`周:${self.surroundings}`);
+    } else {
+      curr.lastSurroundingsPos = prev.lastSurroundingsPos;
+    }
+
+    if (isIssueTrigger || movedFromBlockScan >= 12) {
+      const distantStr = formatDistantLandmarks(state, landmarks);
+      if (distantStr) {
+        lines.push(`远地标:${distantStr}`);
+      }
     }
   }
 

@@ -155,9 +155,13 @@ def offline_uuid(username: str) -> str:
 def write_headless_options() -> None:
     opts = GAME_DIR / "options.txt"
     if opts.exists():
+        existing = opts.read_text(encoding="utf-8")
+        if "renderDistance:3" in existing:
+            opts.write_text(existing.replace("renderDistance:3", "renderDistance:4", 1), encoding="utf-8")
+            print("[Launcher] Upgraded options.txt renderDistance 3 -> 4 (64m client view)")
         return
     content = "\n".join([
-        "renderDistance:3",
+        "renderDistance:4",
         "simulationDistance:4",
         "maxFps:10",
         "graphicsMode:0",

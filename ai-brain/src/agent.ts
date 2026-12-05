@@ -94,6 +94,7 @@ export class AutonomousAgent {
   // Event-driven notable activity counters
   private notableEventScore = 0;
   private lastIsDay: boolean | null = null;
+  private lastDayPhase: string | null = null;
 
   // Sleep/rest mode: 0 token consumption after 30m with no active goal & no player interaction
   private isSleeping = false;
@@ -298,6 +299,8 @@ export class AutonomousAgent {
     this.latestState = state;
     if (!state.inWorld || !state.self) return;
 
+    this.memory.observeLandmarks(state);
+
     if (this.lastIsDay !== null && this.lastIsDay !== state.self.isDay) {
       const phase = state.self.isDay ? '天亮了' : '天黑了';
       this.notableEventScore += 1;
@@ -309,6 +312,18 @@ export class AutonomousAgent {
       }
     }
     this.lastIsDay = state.self.isDay;
+
+    const curPhase = state.self.dayPhase ?? null;
+    if (
+      this.lastDayPhase !== null &&
+      curPhase === '傍晚快天黑' &&
+      this.lastDayPhase !== '傍晚快天黑' &&
+      !this.isSleeping &&
+      !this.currentActionBusy
+    ) {
+      this.queueEvent('傍晚快天黑了', 'day_cycle', 0, false);
+    }
+    this.lastDayPhase = curPhase;
 
     // Layer 1: 0-token Survival Reflex Layer (always active even while sleeping!)
     this.runReflexes(state);
@@ -670,6 +685,7 @@ export class AutonomousAgent {
         newChats,
         this.recalledDiaryText,
         this.lastBaseline,
+        this.memory.data.landmarks,
       );
       this.recalledDiaryText = null;
 

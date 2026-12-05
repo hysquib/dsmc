@@ -206,7 +206,8 @@ async function runReplayTest(): Promise<void> {
   console.log('✅ OFFLINE EVENT REPLAY TEST PASSED (escape protected, actionId attributed, goal resumed)!');
 }
 
-import { deriveSurvivalHint } from './prompts.js';
+import { buildTurnDeltaPrompt, deriveSurvivalHint } from './prompts.js';
+import { MemoryStore } from './memory.js';
 
 function testSurvivalHintStates(): void {
   // 1. Empty-handed start
@@ -231,6 +232,93 @@ function testSurvivalHintStates(): void {
   // 4. Inside spawn protection -> advise AWAY_SPAWN explore immediately
   const protectedState = makeWorldState({ spawnDist: 8, spawnProtected: true });
   assert.ok(deriveSurvivalHint(protectedState)?.includes('AWAY_SPAWN'), 'Spawn-protected state should suggest AWAY_SPAWN');
+
+  // 5. Nighttime near bed with stone pickaxe -> suggest sleep_in_bed
+  const nightWithBed = makeWorldState({ canSleep: true, isDay: false, dayPhase: '夜晚(有怪,可睡觉)' }, false);
+  nightWithBed.inventory = [{ section: 'main', slot: 0, id: 'minecraft:stone_pickaxe', name: 'Stone Pickaxe', count: 1 }];
+  nightWithBed.nearbyBlocks = [{ id: 'minecraft:white_bed', count: 1, x: 12, y: 64, z: 20, dist: 3 }];
+  assert.ok(deriveSurvivalHint(nightWithBed)?.includes('sleep_in_bed'), 'Night with nearby bed should suggest sleep_in_bed');
+}
+
+function testPerceptionAndSpatialMemory(): void {
+  const tmpDir = '/tmp/dsmc-perception-test';
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  const memory = new MemoryStore(`${tmpDir}/memory.json`);
+
+  // 1. Turn 0 prompt must include compass facing, dusk dayPhase + light, 8-way surroundings, entity & block bearings/coords
+  const t0State = makeWorldState({
+    pos: { x: 10, y: 64, z: 20 },
+    yaw: -90, // facing +X (东E)
+    facing: '东E',
+    lookingAt: 'oak_log@14,64,20',
+    dayPhase: '傍晚快天黑',
+    envLocation: '露天',
+    lightLevel: 12,
+    blockLight: 0,
+    surroundings: 'N:平畅 NE:平畅 E:平畅 SE:平畅 S:水域 SW:平畅 W:墙堵 NW:平畅',
+  }, true);
+  t0State.nearbyBlocks = [
+    { id: 'minecraft:oak_log', count: 4, x: 14, y: 64, z: 20, dist: 4, dir: '东E' },
+    { id: 'minecraft:crafting_table', count: 1, x: 12, y: 64, z: 20, dist: 2, dir: '东E' },
+  ];
+  memory.observeLandmarks(t0State);
+  assert.equal(memory.data.landmarks.length, 1, 'Should record nearby crafting_table as landmark');
+  assert.equal(memory.data.landmarks[0].label, '工作台');
+
+  const t0 = buildTurnDeltaPrompt(t0State, '测试初始视角', null, [], null, null, memory.data.landmarks);
+  assert.ok(t0.text.includes('朝:东E'), `Turn 0 should include facing 东E, got:\n${t0.text}`);
+  assert.ok(t0.text.includes('视:oak_log@14,64,20'), 'Turn 0 should include lookingAt');
+  assert.ok(t0.text.includes('时:傍晚快天黑(露天,光12/火0)'), `Turn 0 should include dusk/light phase, got:\n${t0.text}`);
+  assert.ok(t0.text.includes('周:N:平畅'), 'Turn 0 should include 8-way surroundings');
+  assert.ok(t0.text.includes('Zombie(id=99,东E 2.5m@12,64,20)'), `Turn 0 entities should have dir+coords, got:\n${t0.text}`);
+  assert.ok(t0.text.includes('oak_logx4(东E 4m@14,64,20)'), `Turn 0 blocks should have dir+coords, got:\n${t0.text}`);
+
+  // 2. Cumulative movement check: two 4m steps (< 6m each, total 8m >= 6m) with identical block list -> second step MUST emit 块:
+  const step1State = makeWorldState({ pos: { x: 14, y: 64, z: 20 }, dayPhase: '傍晚快天黑', envLocation: '露天', lightLevel: 12 }, false);
+  step1State.nearbyBlocks = t0State.nearbyBlocks;
+  const t1 = buildTurnDeltaPrompt(step1State, '空闲自主决策', null, [], null, t0.baseline, memory.data.landmarks);
+  assert.ok(!t1.text.includes('\n块:'), 'After only 4m with same blocks, 块: may stay quiet to save tokens');
+
+  const step2State = makeWorldState({ pos: { x: 18, y: 64, z: 20 }, dayPhase: '傍晚快天黑', envLocation: '露天', lightLevel: 12 }, false);
+  step2State.nearbyBlocks = t0State.nearbyBlocks;
+  const t2 = buildTurnDeltaPrompt(step2State, '空闲自主决策', null, [], null, t1.baseline, memory.data.landmarks);
+  assert.ok(t2.text.includes('\n块:oak_logx4'), `Second 4m step (total 8m >= 6m) MUST emit 块:, got:\n${t2.text}`);
+
+  // 3. Action stuck trigger with 0 movement MUST immediately refresh 块: and 周:
+  const stuckState = makeWorldState({
+    pos: { x: 18, y: 64, z: 20 },
+    facing: '西W',
+    dayPhase: '夜晚(有怪,可睡觉)',
+    envLocation: '露天',
+    lightLevel: 4,
+    surroundings: 'N:墙堵 NE:平畅 E:平畅 SE:平畅 S:平畅 SW:平畅 W:平畅 NW:平畅',
+  }, false);
+  stuckState.nearbyBlocks = step2State.nearbyBlocks;
+  const t3 = buildTurnDeltaPrompt(stuckState, '动作stuck:gather(Cannot reach)', null, [], null, t2.baseline, memory.data.landmarks);
+  assert.ok(t3.text.includes('\n块:'), 'Stuck trigger MUST refresh nearby blocks even when moved=0');
+  assert.ok(t3.text.includes('\n周:N:墙堵'), 'Stuck trigger MUST refresh 8-way surroundings');
+  assert.ok(t3.text.includes('时:夜晚(有怪,可睡觉)'), 'DayPhase flip to night MUST be reported');
+
+  // 4. Moving 30m East away from crafting_table surfaces 远地标:工作台(西W 30m@12,64,20)
+  const farState = makeWorldState({
+    pos: { x: 42, y: 64, z: 20 },
+    dayPhase: '夜晚(有怪,可睡觉)',
+    envLocation: '露天',
+    lightLevel: 4,
+  }, false);
+  farState.nearbyBlocks = [{ id: 'minecraft:coal_ore', count: 3, x: 44, y: 63, z: 20, dist: 2.2 }];
+  memory.observeLandmarks(farState);
+  const tFar = buildTurnDeltaPrompt(farState, '动作completed:explore', null, [], null, t3.baseline, memory.data.landmarks);
+  assert.ok(tFar.text.includes('远地标:工作台(西W 30m@12,64,20)'), `Far state should report distant landmark with compass bearing, got:\n${tFar.text}`);
+
+  // 5. Returning to (12,64,20) when crafting_table is broken (empty nearbyBlocks) prunes stale landmark
+  const returnedMissing = makeWorldState({ pos: { x: 12, y: 64, z: 20 } }, false);
+  returnedMissing.nearbyBlocks = [];
+  memory.observeLandmarks(returnedMissing);
+  assert.equal(memory.data.landmarks.length, 0, 'Missing workstation right next to player should prune stale landmark');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  console.log('✅ PERCEPTION, COMPASS, DAY/NIGHT & SPATIAL LANDMARK TEST PASSED!');
 }
 
 async function testSpawnProtectionAutoEscape(): Promise<void> {
@@ -316,6 +404,7 @@ async function testSpawnProtectionAutoEscape(): Promise<void> {
 }
 
 testSurvivalHintStates();
+testPerceptionAndSpatialMemory();
 runReplayTest()
   .then(() => testSpawnProtectionAutoEscape())
   .catch((err) => {

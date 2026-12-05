@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ActiveGoal, GoalUpdate, StrategicPlan, Vec3 } from './types.js';
+import type { ActiveGoal, GoalUpdate, StrategicPlan, Vec3, WorldState } from './types.js';
+
+export interface Landmark {
+  kind: string;
+  label: string;
+  dimension: string;
+  x: number;
+  y: number;
+  z: number;
+  updatedAt: number;
+}
 
 export interface HistoryEntry {
   time: string;
@@ -20,6 +30,7 @@ export interface PersistedMemory {
   plan: StrategicPlan;
   currentGoal: ActiveGoal | null;
   homePos: Vec3 | null;
+  landmarks: Landmark[];
   compressedDigest: string;
   notes: string[];
   recentHistory: HistoryEntry[];
@@ -51,6 +62,7 @@ export class MemoryStore {
           },
           currentGoal: parsed.currentGoal ?? null,
           homePos: parsed.homePos ?? null,
+          landmarks: Array.isArray(parsed.landmarks) ? parsed.landmarks.slice(-16) : [],
           compressedDigest: typeof parsed.compressedDigest === 'string' ? parsed.compressedDigest : '',
           notes: Array.isArray(parsed.notes) ? parsed.notes.slice(-20) : [],
           recentHistory: Array.isArray(parsed.recentHistory) ? parsed.recentHistory.slice(-12) : [],
@@ -71,6 +83,7 @@ export class MemoryStore {
       },
       currentGoal: null,
       homePos: null,
+      landmarks: [],
       compressedDigest: '',
       notes: [],
       recentHistory: [],
@@ -249,4 +262,108 @@ export class MemoryStore {
     }
     return null;
   }
+
+  public observeLandmarks(state: WorldState): void {
+    if (!state.inWorld || !state.self) return;
+    const self = state.self;
+    const dim = self.dimension || 'minecraft:overworld';
+    const blocks = state.nearbyBlocks ?? [];
+    const now = Date.now();
+    let changed = false;
+
+    const observed: Array<{ kind: string; label: string; x: number; y: number; z: number; dist: number }> = [];
+    for (const b of blocks) {
+      const poi = mapBlockToLandmarkPoi(b.id);
+      if (!poi) continue;
+      observed.push({ ...poi, x: b.x, y: b.y, z: b.z, dist: b.dist });
+    }
+
+    // Prune stale landmarks in the same dimension if we are right next to their recorded location and they vanished
+    const kept: Landmark[] = [];
+    for (const lm of this.data.landmarks) {
+      if (lm.dimension === dim && lm.kind !== 'magic_stone') {
+        const horizDist = Math.hypot(self.pos.x - lm.x, self.pos.z - lm.z);
+        const dy = Math.abs(self.pos.y - lm.y);
+        if (horizDist <= 12 && dy <= 5) {
+          const matching = observed.filter((o) => o.kind === lm.kind);
+          const distToLm = Math.hypot(self.pos.x - lm.x, self.pos.y - lm.y, self.pos.z - lm.z);
+          const minMatchDist = matching.length > 0 ? Math.min(...matching.map((m) => m.dist)) : Infinity;
+          if (matching.length === 0 || minMatchDist > distToLm + 2.0) {
+            changed = true;
+            continue;
+          }
+        }
+      }
+      kept.push(lm);
+    }
+    this.data.landmarks = kept;
+
+    const stone = state.flowerstone?.nearbyStone;
+    if (stone && typeof stone.x === 'number' && typeof stone.y === 'number' && typeof stone.z === 'number') {
+      observed.push({
+        kind: 'magic_stone',
+        label: (stone.name && stone.name.trim()) ? stone.name.trim().slice(0, 24) : '魔法石',
+        x: Math.round(stone.x),
+        y: Math.round(stone.y),
+        z: Math.round(stone.z),
+        dist: Math.hypot(self.pos.x - stone.x, self.pos.y - stone.y, self.pos.z - stone.z),
+      });
+    }
+
+    for (const poi of observed) {
+      const existing = this.data.landmarks.find(
+        (lm) =>
+          lm.dimension === dim &&
+          lm.kind === poi.kind &&
+          Math.hypot(lm.x - poi.x, lm.y - poi.y, lm.z - poi.z) <= 3.5,
+      );
+      if (existing) {
+        if (existing.x !== poi.x || existing.y !== poi.y || existing.z !== poi.z || existing.label !== poi.label) {
+          existing.x = poi.x;
+          existing.y = poi.y;
+          existing.z = poi.z;
+          existing.label = poi.label;
+          existing.updatedAt = now;
+          changed = true;
+        }
+      } else {
+        this.data.landmarks.push({
+          kind: poi.kind,
+          label: poi.label,
+          dimension: dim,
+          x: poi.x,
+          y: poi.y,
+          z: poi.z,
+          updatedAt: now,
+        });
+        changed = true;
+      }
+    }
+
+    if (this.data.landmarks.length > 16) {
+      this.data.landmarks.sort((a, b) => a.updatedAt - b.updatedAt);
+      this.data.landmarks = this.data.landmarks.slice(-16);
+      changed = true;
+    }
+
+    if (changed) {
+      this.save();
+    }
+  }
+}
+
+function mapBlockToLandmarkPoi(rawId: string): { kind: string; label: string } | null {
+  const id = rawId.toLowerCase();
+  const pathPart = id.includes(':') ? id.slice(id.indexOf(':') + 1) : id;
+  if (pathPart.includes('crafting_table')) return { kind: 'crafting_table', label: '工作台' };
+  if (pathPart.includes('furnace') || pathPart === 'smoker') return { kind: 'furnace', label: '熔炉' };
+  if (pathPart.includes('chest') || pathPart === 'barrel') return { kind: 'chest', label: '箱子' };
+  if (pathPart.endsWith('_bed')) return { kind: 'bed', label: '床' };
+  if (pathPart === 'enchanting_table') return { kind: 'enchanting_table', label: '附魔台' };
+  if (pathPart === 'anvil' || pathPart === 'chipped_anvil' || pathPart === 'damaged_anvil') {
+    return { kind: 'anvil', label: '铁砧' };
+  }
+  if (pathPart === 'spawner') return { kind: 'spawner', label: '刷怪笼' };
+  if (pathPart === 'nether_portal') return { kind: 'nether_portal', label: '下界门' };
+  return null;
 }

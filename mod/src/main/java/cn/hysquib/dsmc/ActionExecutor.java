@@ -55,6 +55,9 @@ public class ActionExecutor {
     private static final long PROTECTED_TTL_MS = 600_000L;
     private static volatile long lastProtectedHitAt = 0L;
 
+    private static final Map<BlockPos, Long> UNREACHABLE_BLOCKS = new ConcurrentHashMap<>();
+    private static final long UNREACHABLE_TTL_MS = 90_000L;
+
     public static boolean isProtectedBlock(BlockPos pos) {
         Long ts = PROTECTED_BLOCKS.get(pos);
         if (ts == null) return false;
@@ -79,6 +82,28 @@ public class ActionExecutor {
 
     public static boolean recentlyHitProtection() {
         return lastProtectedHitAt > 0L && (System.currentTimeMillis() - lastProtectedHitAt < 180_000L);
+    }
+
+    public static boolean isTemporarilyUnreachable(BlockPos pos) {
+        Long ts = UNREACHABLE_BLOCKS.get(pos);
+        if (ts == null) return false;
+        if (System.currentTimeMillis() - ts > UNREACHABLE_TTL_MS) {
+            UNREACHABLE_BLOCKS.remove(pos);
+            return false;
+        }
+        return true;
+    }
+
+    public static void markUnreachableBlock(BlockPos pos) {
+        if (pos == null) return;
+        long now = System.currentTimeMillis();
+        if (UNREACHABLE_BLOCKS.size() > 512) {
+            UNREACHABLE_BLOCKS.entrySet().removeIf(e -> now - e.getValue() > UNREACHABLE_TTL_MS);
+            if (UNREACHABLE_BLOCKS.size() > 512) {
+                UNREACHABLE_BLOCKS.clear();
+            }
+        }
+        UNREACHABLE_BLOCKS.put(pos.toImmutable(), now);
     }
 
     private final Consumer<JsonObject> eventEmitter;
@@ -114,6 +139,7 @@ public class ActionExecutor {
     private float mineProgress = 0.0f;
     private Direction mineFace = Direction.UP;
     private int gatherRemaining = 0;
+    private int gatherTotalBroken = 0;
     private int pickupWaitTicks = 0;
     private int initialFoodLevel = 20;
     private int craftStage = 0;
@@ -197,6 +223,7 @@ public class ActionExecutor {
         mineStarted = false;
         mineProgress = 0.0f;
         gatherRemaining = 0;
+        gatherTotalBroken = 0;
         pickupWaitTicks = 0;
         craftStage = 0;
         craftWaitTicks = 0;
@@ -352,7 +379,11 @@ public class ActionExecutor {
             case "gather" -> {
                 String kw = getStr(p, "block", "log");
                 this.gatherRemaining = Math.max(1, Math.min(8, getInt(p, "count", 3)));
-                this.miningPos = findNearestBlock(player, world, kw, 16);
+                this.gatherTotalBroken = 0;
+                this.miningPos = findNearestBlock(player, world, kw, 22);
+                if (this.miningPos == null && isStoneKeyword(kw)) {
+                    this.miningPos = findSoilCoveringShallowStone(player, world);
+                }
                 if (this.miningPos == null) {
                     finish("failed", "No matching block found nearby: " + kw);
                     return;
@@ -416,10 +447,10 @@ public class ActionExecutor {
                 this.actionDesc = "craft(" + outId + " x" + craftRemaining + ")";
             }
             case "smelt" -> {
-                BlockPos furnacePos = findNearestBlock(player, world, "furnace", 10);
-                if (furnacePos == null) furnacePos = findNearestBlock(player, world, "smoker", 10);
+                BlockPos furnacePos = findNearestBlock(player, world, "furnace", 20);
+                if (furnacePos == null) furnacePos = findNearestBlock(player, world, "smoker", 20);
                 if (furnacePos == null) {
-                    finish("failed", "No furnace or smoker found within 10 blocks");
+                    finish("failed", "No furnace or smoker found within 20 blocks");
                     return;
                 }
                 this.miningPos = furnacePos;
@@ -429,9 +460,9 @@ public class ActionExecutor {
                 this.actionDesc = "smelt(" + getStr(p, "input", "take_output") + ")";
             }
             case "sleep_in_bed" -> {
-                BlockPos bedPos = findNearestBlock(player, world, "_bed", 14);
+                BlockPos bedPos = findNearestBlock(player, world, "_bed", 24);
                 if (bedPos == null) {
-                    finish("failed", "No bed found within 14 blocks");
+                    finish("failed", "No bed found within 24 blocks");
                     return;
                 }
                 this.miningPos = bedPos;
@@ -444,10 +475,10 @@ public class ActionExecutor {
                 finish("completed", equipped > 0 ? ("Equipped " + equipped + " armor piece(s)") : "No better armor in inventory");
             }
             case "store_items", "take_items" -> {
-                BlockPos chestPos = findNearestBlock(player, world, "chest", 10);
-                if (chestPos == null) chestPos = findNearestBlock(player, world, "barrel", 10);
+                BlockPos chestPos = findNearestBlock(player, world, "chest", 20);
+                if (chestPos == null) chestPos = findNearestBlock(player, world, "barrel", 20);
                 if (chestPos == null) {
-                    finish("failed", "No chest or barrel found within 10 blocks");
+                    finish("failed", "No chest or barrel found within 20 blocks");
                     return;
                 }
                 this.miningPos = chestPos;
@@ -622,7 +653,10 @@ public class ActionExecutor {
                 expectedBrokenBlock = null;
                 if ("gather".equals(actionType) && gatherRemaining > 0) {
                     String kw = getStr(params, "block", "log");
-                    miningPos = findNearestBlock(player, world, kw, 16);
+                    miningPos = findNearestBlock(player, world, kw, 22);
+                    if (miningPos == null && isStoneKeyword(kw)) {
+                        miningPos = findSoilCoveringShallowStone(player, world);
+                    }
                     mineStarted = false;
                     mineProgress = 0.0f;
                     currentPath = null;
@@ -674,9 +708,10 @@ public class ActionExecutor {
                 client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
                 return;
             }
-            navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, true);
+            navigateTowards(client, player, world, center.x, center.y, center.z, 1.6, true);
             if (checkStuck(client, player)) {
                 PathHelper.releaseMovementKeys(client);
+                markUnreachableBlock(miningPos);
                 finish("stuck", "Cannot reach block at " + miningPos.toShortString());
             }
             return;
@@ -721,7 +756,12 @@ public class ActionExecutor {
             mineStarted = false;
             mineProgress = 0.0f;
             if ("gather".equals(actionType)) {
-                gatherRemaining--;
+                gatherTotalBroken++;
+                String kw = getStr(params, "block", "log");
+                String brokenId = Registries.BLOCK.getId(state.getBlock()).toString();
+                if (matchesBlockKeyword(brokenId, kw, true) || gatherTotalBroken >= 10) {
+                    gatherRemaining--;
+                }
             }
             pickupWaitTicks = 16;
         }
@@ -790,9 +830,10 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
                 if (checkStuck(client, player)) {
                     PathHelper.releaseMovementKeys(client);
+                    markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach block at " + miningPos.toShortString());
                 }
                 return;
@@ -907,16 +948,17 @@ public class ActionExecutor {
         if (craftStage == 0) {
             if (needsTable) {
                 if (!(player.currentScreenHandler instanceof CraftingScreenHandler)) {
-                    BlockPos tablePos = findNearestBlock(player, world, "crafting_table", 8);
+                    BlockPos tablePos = findNearestBlock(player, world, "crafting_table", 20);
                     if (tablePos == null) {
-                        finish("failed", "Recipe requires a crafting_table nearby (within 8 blocks)");
+                        finish("failed", "Recipe requires a crafting_table nearby (within 20 blocks)");
                         return;
                     }
                     Vec3d center = Vec3d.ofCenter(tablePos);
                     if (player.getEyePos().distanceTo(center) > 4.2) {
-                        navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                        navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
                         if (checkStuck(client, player)) {
                             PathHelper.releaseMovementKeys(client);
+                            markUnreachableBlock(tablePos);
                             finish("stuck", "Cannot reach crafting_table at " + tablePos.toShortString());
                         }
                         return;
@@ -1138,9 +1180,10 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
                 if (checkStuck(client, player)) {
                     PathHelper.releaseMovementKeys(client);
+                    markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach furnace at " + miningPos.toShortString());
                 }
                 return;
@@ -1223,9 +1266,10 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                navigateTowards(client, player, world, center.x, center.y, center.z, 2.0, false);
                 if (checkStuck(client, player)) {
                     PathHelper.releaseMovementKeys(client);
+                    markUnreachableBlock(miningPos);
                     finish("stuck", "Cannot reach container at " + miningPos.toShortString());
                 }
                 return;
@@ -1579,26 +1623,140 @@ public class ActionExecutor {
         }
     }
 
-    private BlockPos findNearestBlock(ClientPlayerEntity player, ClientWorld world, String keyword, int radius) {
-        String kw = keyword.toLowerCase();
+    private static boolean isStoneKeyword(String rawKw) {
+        if (rawKw == null) return false;
+        String kw = rawKw.toLowerCase().trim();
+        if (kw.startsWith("minecraft:")) kw = kw.substring("minecraft:".length());
+        return kw.equals("stone") || kw.equals("cobblestone");
+    }
+
+    public static boolean matchesBlockKeyword(String fullId, String rawKw, boolean allowWoodFallback) {
+        if (rawKw == null || rawKw.isBlank()) return false;
+        String id = fullId.toLowerCase();
+        String path = id.contains(":") ? id.substring(id.indexOf(':') + 1) : id;
+        String kw = rawKw.toLowerCase().trim();
+        if (kw.startsWith("minecraft:")) {
+            kw = kw.substring("minecraft:".length());
+        }
+        if (path.equals(kw) || id.equals(rawKw.toLowerCase().trim()) || id.contains(kw)) {
+            return true;
+        }
+        if (kw.equals("log") || kw.equals("logs") || kw.equals("wood") || kw.equals("tree") || kw.equals("planks")) {
+            return path.endsWith("_log") || path.endsWith("_stem") || path.endsWith("_wood");
+        }
+        if (allowWoodFallback && (kw.endsWith("_log") || kw.endsWith("_wood"))) {
+            return path.endsWith("_log") || path.endsWith("_stem") || path.endsWith("_wood");
+        }
+        if (kw.equals("stone") || kw.equals("cobblestone")) {
+            return path.equals("stone") || path.equals("cobblestone") || path.equals("cobbled_deepslate")
+                    || path.equals("deepslate") || path.equals("andesite") || path.equals("diorite") || path.equals("granite");
+        }
+        if (kw.equals("dirt")) {
+            return path.equals("dirt") || path.equals("grass_block") || path.equals("coarse_dirt")
+                    || path.equals("podzol") || path.equals("rooted_dirt");
+        }
+        if (kw.equals("bed") || kw.equals("_bed")) {
+            return path.endsWith("_bed");
+        }
+        if (kw.equals("chest") || kw.equals("container")) {
+            return path.contains("chest") || path.equals("barrel");
+        }
+        if (kw.equals("furnace")) {
+            return path.contains("furnace") || path.equals("smoker");
+        }
+        if (kw.equals("crops") || kw.equals("wheat_crops")) {
+            return path.equals("wheat") || path.equals("carrots") || path.equals("potatoes")
+                    || path.equals("beetroots") || path.equals("sweet_berry_bush");
+        }
+        if (kw.equals("magic_stone") || kw.equals("waystone")) {
+            return id.startsWith("flowerstone:") && path.contains("stone");
+        }
+        return false;
+    }
+
+    private boolean hasSolidSupportBelow(ClientWorld world, BlockPos pos, int depth) {
+        for (int i = 1; i <= depth; i++) {
+            BlockPos below = pos.down(i);
+            BlockState s = world.getBlockState(below);
+            if (!s.isAir() && !s.getCollisionShape(world, below).isEmpty()) {
+                String p = Registries.BLOCK.getId(s.getBlock()).getPath();
+                if (!p.endsWith("_leaves")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private BlockPos findSoilCoveringShallowStone(ClientPlayerEntity player, ClientWorld world) {
         BlockPos center = player.getBlockPos();
         BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
+        double bestScore = Double.MAX_VALUE;
+        for (int dx = -6; dx <= 6; dx++) {
+            for (int dz = -6; dz <= 6; dz++) {
+                // Never dig straight down under player's own feet
+                if (dx * dx + dz * dz < 2) continue;
+                for (int dy = -4; dy <= -1; dy++) {
+                    BlockPos stonePos = center.add(dx, dy, dz);
+                    if (isProtectedBlock(stonePos) || isTemporarilyUnreachable(stonePos)) continue;
+                    BlockState sState = world.getBlockState(stonePos);
+                    if (sState.isAir()) continue;
+                    String sId = Registries.BLOCK.getId(sState.getBlock()).toString().toLowerCase();
+                    if (!matchesBlockKeyword(sId, "stone", false)) continue;
+
+                    BlockPos topSoil = null;
+                    int depth = 0;
+                    for (int k = 1; k <= 3; k++) {
+                        BlockPos up = stonePos.up(k);
+                        BlockState uState = world.getBlockState(up);
+                        String uPath = Registries.BLOCK.getId(uState.getBlock()).getPath().toLowerCase();
+                        if (uPath.equals("dirt") || uPath.equals("grass_block") || uPath.equals("coarse_dirt")
+                                || uPath.equals("podzol") || uPath.equals("gravel") || uPath.equals("sand")) {
+                            topSoil = up;
+                            depth = k;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (topSoil == null) continue;
+                    if (Math.abs(topSoil.getY() - center.getY()) > 3) continue;
+                    if (isProtectedBlock(topSoil) || isTemporarilyUnreachable(topSoil)) continue;
+                    if (!world.getBlockState(topSoil.up()).getCollisionShape(world, topSoil.up()).isEmpty()) continue;
+
+                    double score = center.getSquaredDistance(topSoil) + (depth - 1) * 8.0;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = topSoil;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private BlockPos findNearestBlock(ClientPlayerEntity player, ClientWorld world, String keyword, int radius) {
+        BlockPos center = player.getBlockPos();
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                for (int dy = -2; dy <= 4; dy++) {
+                for (int dy = -6; dy <= 6; dy++) {
                     BlockPos pos = center.add(dx, dy, dz);
-                    if (isProtectedBlock(pos)) continue;
+                    if (isProtectedBlock(pos) || isTemporarilyUnreachable(pos)) continue;
                     BlockState state = world.getBlockState(pos);
                     if (state.isAir()) continue;
                     String id = Registries.BLOCK.getId(state.getBlock()).toString().toLowerCase();
-                    if (id.equals(kw) || id.equals("minecraft:" + kw) || id.contains(kw)) {
-                        if (!hasExposedFace(world, pos)) continue;
-                        double d = center.getSquaredDistance(pos);
-                        if (d < bestDistSq) {
-                            bestDistSq = d;
-                            best = pos;
-                        }
+                    boolean primaryMatch = matchesBlockKeyword(id, keyword, false);
+                    boolean fallbackMatch = primaryMatch || matchesBlockKeyword(id, keyword, true);
+                    if (!fallbackMatch) continue;
+                    if (dy >= 4 && !hasSolidSupportBelow(world, pos, 4)) continue;
+                    if (!hasExposedFace(world, pos)) continue;
+                    double score = center.getSquaredDistance(pos)
+                            + (Math.abs(dy) > 3 ? 40.0 : 0.0)
+                            + (primaryMatch ? 0.0 : 120.0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = pos;
                     }
                 }
             }

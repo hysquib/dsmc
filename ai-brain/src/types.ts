@@ -15,6 +15,8 @@ export interface SelfState {
   pos: Vec3;
   yaw: number;
   pitch: number;
+  facing?: string;
+  lookingAt?: string;
   health: number;
   maxHealth: number;
   food: number;
@@ -31,8 +33,15 @@ export interface SelfState {
   biome: string;
   timeOfDay: number;
   isDay: boolean;
+  dayPhase?: string;
+  canSleep?: boolean;
   isRaining: boolean;
   lightLevel: number;
+  skyLight?: number;
+  blockLight?: number;
+  skyVisible?: boolean;
+  envLocation?: string;
+  surroundings?: string;
   heldItem: string;
   selectedSlot: number;
   currentAction: string;
@@ -62,6 +71,7 @@ export interface NearbyEntity {
   y: number;
   z: number;
   dist: number;
+  dir?: string;
   health?: number;
   item?: string;
   count?: number;
@@ -74,6 +84,7 @@ export interface NearbyBlock {
   y: number;
   z: number;
   dist: number;
+  dir?: string;
 }
 
 export interface FlowerStoneState {
