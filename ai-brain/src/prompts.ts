@@ -26,14 +26,23 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 - mine_block: 挖掘指定坐标方块。params: { "x": int, "y": int, "z": int }
 - place_block: 放置背包里的方块。params: { "item": "crafting_table" | "cobblestone" | "torch" | ..., "x"?: int, "y"?: int, "z"?: int }
 - craft: 合成物品（支持原版和模组配方，3x3配方需附近8格内有工作台）。params: { "item": "oak_planks" | "stick" | "crafting_table" | "wooden_pickaxe" | "stone_pickaxe" | "bread" | ..., "count": 1~8 }
+- smelt: 使用附近熔炉/烟熏炉烧炼或取出成品（烤肉/烧铁矿/烧木炭）。params: { "input"?: "raw_iron" | "raw_beef" | "potato" | ..., "fuel"?: "coal" | "planks" | ... }
 - eat_food: 吃背包里最好的食物回复饱食度。params: { "item"?: "bread" | ... }
+- sleep_in_bed: 寻找附近床睡觉跳过夜晚并设重生点。params: {}
+- equip_armor: 自动穿戴背包里更好的护甲（含模组护甲/法袍）。params: {}
+- store_items: 把物品存进附近箱子/木桶。params: { "item"?: "cobblestone" | ... }
+- take_items: 从附近箱子/木桶取物品。params: { "item"?: "iron" | "bread" | ... }
+- drop_item: 丢弃背包物品或扔东西送给玩家。params: { "item": "bread" | ..., "all"?: false }
+- pickup_items: 主动走过去捡起周围地面掉落物。params: {}
 - move_to: 走到目标坐标。params: { "x": number, "y": number, "z": number, "radius"?: number }
 - explore: 往某个方向探索。params: { "direction": "N"|"S"|"E"|"W"|"NE"|"NW"|"SE"|"SW"|"random", "distance": 10~35 }
 - follow_player: 跟随附近某位玩家。params: { "playerName": "玩家名", "distance"?: 3, "seconds"?: 10 }
 - flee: 立刻远离危险。params: { "distance"?: 16, "fromX"?: number, "fromZ"?: number }
+- jump: 原地跳1~3下（打招呼/卡住脱困）。params: { "times"?: 1~3 }
+- pillar_up: 脚下垫方块向上爬（掉进坑/矿洞时脱困）。params: { "count"?: 1~6 }
 - attack_entity: 攻击指定 ID 的实体。params: { "entityId": number }
 - hunt: 狩猎附近动物或攻击附近敌对生物。params: { "target": "zombie" | "skeleton" | "cow" | "pig" | "sheep" | "chicken" | ... }
-- interact_block: 右键交互方块（睡觉、开门、工作台、箱子等）。params: { "x": int, "y": int, "z": int }
+- interact_block: 右键交互方块（开门、拉杆、按钮、魔法石等）。params: { "x": int, "y": int, "z": int }
 - equip: 切换手持物品。params: { "item": "stone_sword" | "torch" | ... }
 - use_item: 右键使用当前手持物品（如法杖/盾牌/弓）。params: { "ticks"?: 10 }
 - look_at: 看向某坐标。params: { "x": number, "y": number, "z": number }

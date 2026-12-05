@@ -9,9 +9,12 @@ import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.FoodComponent;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.ItemEntity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ArmorItem;
+import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.SwordItem;
 import net.minecraft.item.AxeItem;
@@ -21,7 +24,9 @@ import net.minecraft.recipe.RecipeEntry;
 import net.minecraft.recipe.RecipeType;
 import net.minecraft.recipe.ShapedRecipe;
 import net.minecraft.registry.Registries;
+import net.minecraft.screen.AbstractFurnaceScreenHandler;
 import net.minecraft.screen.CraftingScreenHandler;
+import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
@@ -288,6 +293,76 @@ public class ActionExecutor {
                 this.maxTicks = 280;
                 this.actionDesc = "craft(" + outId + " x" + craftRemaining + ")";
             }
+            case "smelt" -> {
+                BlockPos furnacePos = findNearestBlock(player, world, "furnace", 10);
+                if (furnacePos == null) furnacePos = findNearestBlock(player, world, "smoker", 10);
+                if (furnacePos == null) {
+                    finish("failed", "No furnace or smoker found within 10 blocks");
+                    return;
+                }
+                this.miningPos = furnacePos;
+                this.craftStage = 0;
+                this.craftWaitTicks = 0;
+                this.maxTicks = 220;
+                this.actionDesc = "smelt(" + getStr(p, "input", "take_output") + ")";
+            }
+            case "sleep_in_bed" -> {
+                BlockPos bedPos = findNearestBlock(player, world, "_bed", 14);
+                if (bedPos == null) {
+                    finish("failed", "No bed found within 14 blocks");
+                    return;
+                }
+                this.miningPos = bedPos;
+                this.actionType = "interact_block";
+                this.maxTicks = 180;
+                this.actionDesc = "sleep_in_bed(" + bedPos.toShortString() + ")";
+            }
+            case "equip_armor" -> {
+                int equipped = handleEquipArmor(client, player);
+                finish("completed", equipped > 0 ? ("Equipped " + equipped + " armor piece(s)") : "No better armor in inventory");
+            }
+            case "store_items", "take_items" -> {
+                BlockPos chestPos = findNearestBlock(player, world, "chest", 10);
+                if (chestPos == null) chestPos = findNearestBlock(player, world, "barrel", 10);
+                if (chestPos == null) {
+                    finish("failed", "No chest or barrel found within 10 blocks");
+                    return;
+                }
+                this.miningPos = chestPos;
+                this.craftStage = 0;
+                this.craftWaitTicks = 0;
+                this.maxTicks = 200;
+                this.actionDesc = act + "(" + getStr(p, "item", "") + ")";
+            }
+            case "drop_item" -> {
+                String itemKw = getStr(p, "item", "");
+                boolean dropAll = p.has("all") && p.get("all").getAsBoolean();
+                int slot = findItemSlot(player, itemKw);
+                if (slot < 0) {
+                    finish("failed", "Item not found to drop: " + itemKw);
+                    return;
+                }
+                moveSlotToHotbarAndSelect(client, player, slot);
+                player.dropSelectedItem(dropAll);
+                finish("completed", "Dropped " + itemKw + (dropAll ? " (all)" : " (1)"));
+            }
+            case "pickup_items" -> {
+                this.maxTicks = 160;
+                this.actionDesc = "pickup_items";
+            }
+            case "jump" -> {
+                int times = Math.max(1, Math.min(4, getInt(p, "times", 1)));
+                this.gatherRemaining = times;
+                this.maxTicks = times * 22 + 20;
+                this.actionDesc = "jump(" + times + ")";
+            }
+            case "pillar_up" -> {
+                int count = Math.max(1, Math.min(6, getInt(p, "count", 2)));
+                this.gatherRemaining = count;
+                this.craftStage = 0;
+                this.maxTicks = count * 25 + 40;
+                this.actionDesc = "pillar_up(" + count + ")";
+            }
             default -> finish("failed", "Unknown action: " + act);
         }
     }
@@ -338,6 +413,11 @@ public class ActionExecutor {
             }
             case "interact_block" -> tickInteractBlock(client, player, world);
             case "craft" -> tickCraft(client, player, world);
+            case "smelt" -> tickSmelt(client, player, world);
+            case "store_items", "take_items" -> tickContainer(client, player, world);
+            case "pickup_items" -> tickPickupItems(client, player, world);
+            case "jump" -> tickJump(client, player);
+            case "pillar_up" -> tickPillarUp(client, player, world);
             default -> finish("failed", "Unhandled action: " + actionType);
         }
     }
@@ -760,6 +840,265 @@ public class ActionExecutor {
         if (partialCraftable != null) return partialCraftable;
         if (exactFallback != null) return exactFallback;
         return partialFallback;
+    }
+
+    private int handleEquipArmor(MinecraftClient client, ClientPlayerEntity player) {
+        if (client.interactionManager == null || player.playerScreenHandler == null) return 0;
+        int equipped = 0;
+        ScreenHandler handler = player.playerScreenHandler;
+        // Slots 9..44 are main inventory + hotbar in PlayerScreenHandler
+        for (int s = 9; s < 45 && s < handler.slots.size(); s++) {
+            ItemStack stack = handler.getSlot(s).getStack();
+            if (stack.isEmpty() || !(stack.getItem() instanceof ArmorItem armor)) continue;
+            int armorSlotIdx = 8 - armor.getSlotType().getEntitySlotId(); // 5=head,6=chest,7=legs,8=feet
+            ItemStack worn = handler.getSlot(armorSlotIdx).getStack();
+            if (worn.isEmpty() || (worn.getItem() instanceof ArmorItem wornArmor && armor.getProtection() > wornArmor.getProtection())) {
+                client.interactionManager.clickSlot(handler.syncId, s, 0, SlotActionType.QUICK_MOVE, player);
+                equipped++;
+            }
+        }
+        return equipped;
+    }
+
+    private void tickSmelt(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        if (miningPos == null) {
+            finish("failed", "No furnace target");
+            return;
+        }
+        if (craftStage == 0) {
+            Vec3d center = Vec3d.ofCenter(miningPos);
+            if (player.getEyePos().distanceTo(center) > 4.2) {
+                PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+                return;
+            }
+            PathHelper.releaseMovementKeys(client);
+            PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
+            if (client.interactionManager != null) {
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND,
+                        new BlockHitResult(center, Direction.UP, miningPos, false));
+            }
+            craftStage = 1;
+            craftWaitTicks = 0;
+            return;
+        }
+        if (craftStage == 1) {
+            craftWaitTicks++;
+            if (player.currentScreenHandler instanceof AbstractFurnaceScreenHandler) {
+                craftStage = 2;
+            } else if (craftWaitTicks > 30) {
+                finish("failed", "Furnace screen did not open");
+            }
+            return;
+        }
+        if (!(player.currentScreenHandler instanceof AbstractFurnaceScreenHandler handler)) {
+            finish("failed", "Furnace closed unexpectedly");
+            return;
+        }
+
+        StringBuilder summary = new StringBuilder();
+        if (client.interactionManager != null) {
+            // 1. Always collect any finished smelted output in slot 2
+            ItemStack out = handler.getSlot(2).getStack();
+            if (!out.isEmpty()) {
+                summary.append("took ").append(out.getCount()).append("x ").append(Registries.ITEM.getId(out.getItem()).getPath()).append("; ");
+                client.interactionManager.clickSlot(handler.syncId, 2, 0, SlotActionType.QUICK_MOVE, player);
+            }
+
+            // 2. Insert input item into slot 0 if specified
+            String inputKw = getStr(params, "input", "").toLowerCase();
+            if (!inputKw.isEmpty()) {
+                int src = findSlotByKeyword(handler, 3, handler.slots.size(), inputKw);
+                if (src >= 0) {
+                    client.interactionManager.clickSlot(handler.syncId, src, 0, SlotActionType.PICKUP, player);
+                    client.interactionManager.clickSlot(handler.syncId, 0, 0, SlotActionType.PICKUP, player);
+                    if (!handler.getCursorStack().isEmpty()) {
+                        client.interactionManager.clickSlot(handler.syncId, src, 0, SlotActionType.PICKUP, player);
+                    }
+                    summary.append("loaded input ").append(inputKw).append("; ");
+                }
+            }
+
+            // 3. Insert fuel into slot 1 if empty or specified
+            String fuelKw = getStr(params, "fuel", "").toLowerCase();
+            if (handler.getSlot(1).getStack().isEmpty() || !fuelKw.isEmpty()) {
+                int fuelSlot = !fuelKw.isEmpty()
+                        ? findSlotByKeyword(handler, 3, handler.slots.size(), fuelKw)
+                        : findFuelSlot(handler, 3, handler.slots.size());
+                if (fuelSlot >= 0) {
+                    client.interactionManager.clickSlot(handler.syncId, fuelSlot, 0, SlotActionType.PICKUP, player);
+                    client.interactionManager.clickSlot(handler.syncId, 1, 0, SlotActionType.PICKUP, player);
+                    if (!handler.getCursorStack().isEmpty()) {
+                        client.interactionManager.clickSlot(handler.syncId, fuelSlot, 0, SlotActionType.PICKUP, player);
+                    }
+                    summary.append("loaded fuel");
+                }
+            }
+        }
+        player.closeHandledScreen();
+        client.setScreen(null);
+        finish("completed", summary.length() > 0 ? summary.toString() : "Checked furnace");
+    }
+
+    private void tickContainer(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        if (miningPos == null) {
+            finish("failed", "No chest target");
+            return;
+        }
+        if (craftStage == 0) {
+            Vec3d center = Vec3d.ofCenter(miningPos);
+            if (player.getEyePos().distanceTo(center) > 4.2) {
+                PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+                return;
+            }
+            PathHelper.releaseMovementKeys(client);
+            PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
+            if (client.interactionManager != null) {
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND,
+                        new BlockHitResult(center, Direction.UP, miningPos, false));
+            }
+            craftStage = 1;
+            craftWaitTicks = 0;
+            return;
+        }
+        if (craftStage == 1) {
+            craftWaitTicks++;
+            if (player.currentScreenHandler instanceof GenericContainerScreenHandler) {
+                craftStage = 2;
+            } else if (craftWaitTicks > 30) {
+                finish("failed", "Container screen did not open");
+            }
+            return;
+        }
+        if (!(player.currentScreenHandler instanceof GenericContainerScreenHandler handler)) {
+            finish("failed", "Container closed unexpectedly");
+            return;
+        }
+
+        int containerSlots = handler.getRows() * 9;
+        String kw = getStr(params, "item", "").toLowerCase();
+        int moved = 0;
+        if (client.interactionManager != null) {
+            if ("store_items".equals(actionType)) {
+                for (int s = containerSlots; s < handler.slots.size(); s++) {
+                    ItemStack st = handler.getSlot(s).getStack();
+                    if (st.isEmpty()) continue;
+                    String id = Registries.ITEM.getId(st.getItem()).toString().toLowerCase();
+                    if (kw.isEmpty() || id.contains(kw)) {
+                        client.interactionManager.clickSlot(handler.syncId, s, 0, SlotActionType.QUICK_MOVE, player);
+                        moved++;
+                        if (moved >= 6) break;
+                    }
+                }
+            } else {
+                for (int s = 0; s < containerSlots; s++) {
+                    ItemStack st = handler.getSlot(s).getStack();
+                    if (st.isEmpty()) continue;
+                    String id = Registries.ITEM.getId(st.getItem()).toString().toLowerCase();
+                    if (kw.isEmpty() || id.contains(kw)) {
+                        client.interactionManager.clickSlot(handler.syncId, s, 0, SlotActionType.QUICK_MOVE, player);
+                        moved++;
+                        if (moved >= 6) break;
+                    }
+                }
+            }
+        }
+        player.closeHandledScreen();
+        client.setScreen(null);
+        finish("completed", actionType + " moved " + moved + " stack(s)");
+    }
+
+    private void tickPickupItems(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        List<Entity> drops = world.getOtherEntities(player, player.getBoundingBox().expand(14),
+                e -> e instanceof ItemEntity && e.isAlive());
+        if (drops.isEmpty()) {
+            PathHelper.releaseMovementKeys(client);
+            finish("completed", "Picked up nearby items");
+            return;
+        }
+        drops.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(player)));
+        Entity item = drops.get(0);
+        PathHelper.steerTowards(client, item.getX(), item.getY(), item.getZ(), true);
+    }
+
+    private void tickJump(MinecraftClient client, ClientPlayerEntity player) {
+        PathHelper.releaseMovementKeys(client);
+        if (player.isOnGround() && gatherRemaining > 0) {
+            client.options.jumpKey.setPressed(true);
+            gatherRemaining--;
+        } else if (gatherRemaining <= 0 && player.isOnGround() && ticksElapsed > 8) {
+            client.options.jumpKey.setPressed(false);
+            finish("completed", "Jumped");
+        }
+    }
+
+    private void tickPillarUp(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        PathHelper.releaseMovementKeys(client);
+        int blockSlot = findSolidBuildingBlockSlot(player);
+        if (blockSlot < 0) {
+            finish("failed", "No solid building blocks (cobblestone/dirt/planks) to pillar up");
+            return;
+        }
+        moveSlotToHotbarAndSelect(client, player, blockSlot);
+        player.setPitch(88.0f);
+
+        if (craftStage == 0) {
+            if (player.isOnGround()) {
+                client.options.jumpKey.setPressed(true);
+                craftStage = 1;
+            }
+        } else {
+            client.options.jumpKey.setPressed(false);
+            BlockPos below = player.getBlockPos().down();
+            if (world.getBlockState(below).isAir() || world.getBlockState(below).isReplaceable()) {
+                BlockPos support = below.down();
+                if (!world.getBlockState(support).isAir() && client.interactionManager != null) {
+                    Vec3d hit = Vec3d.ofCenter(support).add(0, 0.5, 0);
+                    client.interactionManager.interactBlock(player, Hand.MAIN_HAND,
+                            new BlockHitResult(hit, Direction.UP, support, false));
+                    player.swingHand(Hand.MAIN_HAND);
+                    gatherRemaining--;
+                    if (gatherRemaining <= 0) {
+                        finish("completed", "Pillared up");
+                        return;
+                    }
+                    craftStage = 0;
+                }
+            }
+        }
+    }
+
+    private int findSlotByKeyword(ScreenHandler handler, int start, int end, String kw) {
+        int lim = Math.min(end, handler.slots.size());
+        for (int i = start; i < lim; i++) {
+            ItemStack s = handler.getSlot(i).getStack();
+            if (s.isEmpty()) continue;
+            if (Registries.ITEM.getId(s.getItem()).toString().toLowerCase().contains(kw)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int findFuelSlot(ScreenHandler handler, int start, int end) {
+        String[] preferred = {"coal", "charcoal", "blaze_rod", "_planks", "_log", "stick"};
+        for (String p : preferred) {
+            int idx = findSlotByKeyword(handler, start, end, p);
+            if (idx >= 0) return idx;
+        }
+        return -1;
+    }
+
+    private int findSolidBuildingBlockSlot(ClientPlayerEntity player) {
+        String[] preferred = {"cobblestone", "dirt", "netherrack", "stone", "_planks"};
+        for (String kw : preferred) {
+            int s = findItemSlot(player, kw);
+            if (s >= 0 && player.getInventory().main.get(s).getItem() instanceof BlockItem) return s;
+        }
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = player.getInventory().main.get(i);
+            if (!s.isEmpty() && s.getItem() instanceof BlockItem) return i;
+        }
+        return -1;
     }
 
     private void handleChat(ClientPlayerEntity player, String id, String rawMsg) {
