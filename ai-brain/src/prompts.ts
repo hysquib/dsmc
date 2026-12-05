@@ -85,47 +85,134 @@ ${diaryOutlines}
 接下来每次我会只发给你精简的实时增量状态，请持续连贯地推进目标或自主生存，严格输出 JSON。`;
 }
 
+export interface SnapshotBaseline {
+  x: number;
+  y: number;
+  z: number;
+  biome: string;
+  isDay: boolean;
+  isRaining: boolean;
+  health: number;
+  food: number;
+  heldItem: string;
+  invCounts: Record<string, number>;
+  goalText: string;
+}
+
+export function extractSnapshotBaseline(state: WorldState, currentGoal: ActiveGoal | null): SnapshotBaseline {
+  const self = state.self!;
+  const invCounts: Record<string, number> = {};
+  for (const i of state.inventory ?? []) {
+    const key = i.id.replace('minecraft:', '');
+    invCounts[key] = (invCounts[key] ?? 0) + i.count;
+  }
+  return {
+    x: Math.round(self.pos.x),
+    y: Math.round(self.pos.y),
+    z: Math.round(self.pos.z),
+    biome: self.biome.replace('minecraft:', ''),
+    isDay: self.isDay,
+    isRaining: self.isRaining,
+    health: self.health,
+    food: self.food,
+    heldItem: self.heldItem.replace('minecraft:', ''),
+    invCounts,
+    goalText: currentGoal ? `${currentGoal.title}(${currentGoal.progress})` : '无',
+  };
+}
+
 /**
- * Compact per-turn delta appended to the multi-turn conversation.
- * Keeps uncached input tiny (~120-220 tokens) so DeepSeek cache hit rate stays ~80-92%!
+ * Turn 0 of a new session: sends full compact snapshot.
+ * Turn 1..N: sends ONLY changes (inventory diff, movement/HP/food diff, players/hostiles, new chats)
+ * so uncached input stays ~40-90 tokens and KV Prefix Cache hit rate reaches 90%+!
  */
 export function buildTurnDeltaPrompt(
   state: WorldState,
-  triggerReason: string,
+  triggerSummary: string,
   currentGoal: ActiveGoal | null,
   newChatLines: string[],
   recalledDiaryText: string | null,
-): string {
+  prev: SnapshotBaseline | null,
+): { text: string; baseline: SnapshotBaseline } {
   const self = state.self!;
-  const timePhase = self.isDay ? '白' : '夜';
+  const curr = extractSnapshotBaseline(state, currentGoal);
+  const lines: string[] = [`触发:${triggerSummary}`];
 
-  const invSummary = (state.inventory ?? [])
-    .slice(0, 20)
-    .map((i) => `${i.id.replace('minecraft:', '')}x${i.count}${i.isFood ? '(食)' : ''}`)
-    .join(',') || '空';
+  if (!prev) {
+    // Full compact snapshot for Turn 0 of a fresh session
+    const timePhase = curr.isDay ? '白' : '夜';
+    const invSummary = Object.entries(curr.invCounts)
+      .slice(0, 20)
+      .map(([k, v]) => `${k}x${v}`)
+      .join(',') || '空';
+    const entitiesSummary = (state.nearbyEntities ?? [])
+      .slice(0, 8)
+      .map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`)
+      .join(', ') || '无';
+    const blocksSummary = (state.nearbyBlocks ?? [])
+      .slice(0, 10)
+      .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
+      .join(', ') || '无';
 
-  const entitiesSummary = (state.nearbyEntities ?? [])
-    .slice(0, 8)
-    .map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`)
-    .join(', ') || '无';
+    lines.push(`目标:${curr.goalText}`);
+    lines.push(
+      `态:(${curr.x},${curr.y},${curr.z}) ${curr.biome} ${timePhase}${curr.isRaining ? '雨' : ''} ` +
+      `HP${curr.health}/${self.maxHealth} 食${curr.food}/20 手:${curr.heldItem} 动:${self.currentAction}` +
+      `${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}`,
+    );
+    lines.push(`包:${invSummary}`);
+    lines.push(`体:${entitiesSummary}`);
+    lines.push(`块:${blocksSummary}`);
+  } else {
+    // True delta mode: only emit fields that actually changed or represent danger/targets
+    if (curr.goalText !== prev.goalText) {
+      lines.push(`目标:${curr.goalText}`);
+    }
 
-  const blocksSummary = (state.nearbyBlocks ?? [])
-    .slice(0, 10)
-    .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
-    .join(', ') || '无';
+    const moved = Math.hypot(curr.x - prev.x, curr.z - prev.z) + Math.abs(curr.y - prev.y);
+    const stateParts: string[] = [];
+    if (moved >= 2) stateParts.push(`(${curr.x},${curr.y},${curr.z})`);
+    if (curr.biome !== prev.biome) stateParts.push(curr.biome);
+    if (curr.isDay !== prev.isDay) stateParts.push(curr.isDay ? '天亮了' : '天黑了');
+    if (curr.isRaining !== prev.isRaining) stateParts.push(curr.isRaining ? '下雨' : '雨停');
+    if (curr.health !== prev.health || curr.health <= 12) stateParts.push(`HP${curr.health}`);
+    if (curr.food !== prev.food || curr.food <= 14) stateParts.push(`食${curr.food}`);
+    if (curr.heldItem !== prev.heldItem) stateParts.push(`手:${curr.heldItem}`);
+    if (self.onFire) stateParts.push('着火!');
+    if (self.submerged) stateParts.push('水下!');
+    if (stateParts.length > 0) {
+      lines.push(`态变:${stateParts.join(' ')}`);
+    }
 
-  const goalStr = currentGoal
-    ? `${currentGoal.title} (${currentGoal.progress})`
-    : '无（自主生存）';
+    // Inventory diff only
+    const invDiffs: string[] = [];
+    const allKeys = new Set([...Object.keys(prev.invCounts), ...Object.keys(curr.invCounts)]);
+    for (const k of allKeys) {
+      const delta = (curr.invCounts[k] ?? 0) - (prev.invCounts[k] ?? 0);
+      if (delta > 0) invDiffs.push(`+${k}x${delta}`);
+      else if (delta < 0) invDiffs.push(`${k}${delta}`);
+    }
+    if (invDiffs.length > 0) {
+      lines.push(`包变:${invDiffs.slice(0, 12).join(',')}`);
+    }
 
-  const lines = [
-    `触发:${triggerReason}`,
-    `目标:${goalStr}`,
-    `态:(${Math.round(self.pos.x)},${Math.round(self.pos.y)},${Math.round(self.pos.z)}) ${self.biome.replace('minecraft:', '')} ${timePhase}${self.isRaining ? '雨' : ''} HP${self.health}/${self.maxHealth} 食${self.food}/20 手:${self.heldItem.replace('minecraft:', '')} 动:${self.currentAction}${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}`,
-    `包:${invSummary}`,
-    `体:${entitiesSummary}`,
-    `块:${blocksSummary}`,
-  ];
+    // Only report players, hostiles, and close items/passive targets
+    const importantEntities = (state.nearbyEntities ?? [])
+      .filter((e) => e.category === 'player' || e.category === 'hostile' || (e.category === 'item' && e.dist <= 10) || e.dist <= 8)
+      .slice(0, 6);
+    if (importantEntities.length > 0) {
+      lines.push(`体:${importantEntities.map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`).join(', ')}`);
+    }
+
+    // Only refresh nearby blocks if she moved noticeably (>= 6 blocks)
+    if (moved >= 6) {
+      const blocksSummary = (state.nearbyBlocks ?? [])
+        .slice(0, 8)
+        .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
+        .join(', ');
+      if (blocksSummary) lines.push(`块:${blocksSummary}`);
+    }
+  }
 
   if (newChatLines.length > 0) {
     lines.push(`新聊天:\n${newChatLines.join('\n')}`);
@@ -134,7 +221,7 @@ export function buildTurnDeltaPrompt(
     lines.push(`【临时调取日记】\n${recalledDiaryText}`);
   }
 
-  return lines.join('\n');
+  return { text: lines.join('\n'), baseline: curr };
 }
 
 export function buildPlannerSystemPrompt(config: AppConfig): string {

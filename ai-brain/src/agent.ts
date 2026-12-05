@@ -3,6 +3,7 @@ import { BridgeClient } from './bridgeClient.js';
 import { DeepSeekClient, type ChatMessage } from './deepseekClient.js';
 import { DiaryStore } from './diary.js';
 import { MemoryStore } from './memory.js';
+import { MetricsTracker } from './metrics.js';
 import {
   buildCompressSystemPrompt,
   buildCompressUserPrompt,
@@ -13,6 +14,7 @@ import {
   buildSessionAnchorPrompt,
   buildTacticalSystemPrompt,
   buildTurnDeltaPrompt,
+  type SnapshotBaseline,
 } from './prompts.js';
 import type {
   ActionResultEvent,
@@ -27,37 +29,51 @@ import type {
 } from './types.js';
 
 const PLAYER_JOIN_RE = /(?:joined the game|加入了游戏|进入游戏|上线了)/i;
+const STALE_SELF_GOAL_MS = 15 * 60 * 1000;
+const STALE_PLAYER_GOAL_MS = 25 * 60 * 1000;
+const COALESCE_WINDOW_MS = 850;
 
 export class AutonomousAgent {
   private readonly bridge: BridgeClient;
   private readonly llm: DeepSeekClient;
   private readonly memory: MemoryStore;
   private readonly diary: DiaryStore;
+  private readonly metrics: MetricsTracker;
 
   private latestState: WorldState | null = null;
   private isThinking = false;
   private isPlanning = false;
   private isWritingDiary = false;
   private isCompressing = false;
-  private pendingTrigger: string | null = null;
+
+  // Event-coalescing queue (merges concurrent chat + action results into 1 clean turn)
+  private pendingTriggers: Set<string> = new Set();
+  private pendingTriggerCategory = 'event';
+  private coalesceTimer: NodeJS.Timeout | null = null;
+  private lastPlayerChatReceivedAt: number | null = null;
 
   private lastDecisionAt = 0;
   private lastPlanAt = 0;
   private lastChatSentAt = 0;
   private lastReflexAt = 0;
   private currentActionBusy = false;
-  private hadActivitySinceDiary = false;
+  private consecutiveIdleCount = 0;
 
-  // Sleep/rest mode: 0 token consumption after 30m with no goal & no player interaction
+  // Event-driven notable activity counters (diary/compress/planner only fire when meaningful events happened!)
+  private notableEventScore = 0;
+  private lastIsDay: boolean | null = null;
+
+  // Sleep/rest mode: 0 token consumption after 30m with no active (non-stale) goal & no player interaction
   private isSleeping = false;
   private lastGoalOrInteractionAt = Date.now();
 
-  // Append-only multi-turn conversation buffer for high DeepSeek KV Prefix Cache hit rate (80-92%)
+  // Append-only multi-turn KV-cache session + delta baseline
   private sessionMessages: ChatMessage[] = [];
   private sessionTurnCount = 0;
+  private lastBaseline: SnapshotBaseline | null = null;
   private unreadChatBuffer: string[] = [];
 
-  // On-demand recalled diary (auto-expires after 1 injection into the multi-turn session)
+  // On-demand recalled diary (injected once, then cleared)
   private recalledDiaryText: string | null = null;
 
   private loopTimer: NodeJS.Timeout | null = null;
@@ -65,6 +81,7 @@ export class AutonomousAgent {
   constructor(private readonly config: AppConfig) {
     this.memory = new MemoryStore(config.memoryPath);
     this.diary = new DiaryStore(config.memoryPath);
+    this.metrics = new MetricsTracker(config.memoryPath);
     this.llm = new DeepSeekClient(config);
     this.bridge = new BridgeClient(
       config.bridgeWsUrl,
@@ -74,21 +91,20 @@ export class AutonomousAgent {
   }
 
   public start(): void {
-    console.log(`[Agent] Starting autonomous whale-girl DeepSeek (${this.config.botUsername})...`);
+    console.log(`[Agent] Starting event-driven whale-girl DeepSeek (${this.config.botUsername})...`);
     console.log(`[Agent] Models: tactical=${this.config.chatModel}, planner=${this.config.reasonerModel}`);
     console.log(
-      `[Agent] Token-saving: KV-cache session=${this.config.sessionMaxTurns} turns, ` +
-      `diary=${Math.round(this.config.diaryIntervalMs / 60000)}m, ` +
-      `compress=${Math.round(this.config.compressIntervalMs / 60000)}m, ` +
-      `idleSleep=${Math.round(this.config.idleSleepMs / 60000)}m`,
+      `[Agent] Mode: event-driven + true-delta KV session(${this.config.sessionMaxTurns}t) + ` +
+      `idleSleep(${Math.round(this.config.idleSleepMs / 60000)}m)`,
     );
     this.bridge.connect();
-
-    this.loopTimer = setInterval(() => this.onHeartbeat(), 2000);
+    this.loopTimer = setInterval(() => this.onHeartbeat(), 3000);
   }
 
   public stop(): void {
     if (this.loopTimer) clearInterval(this.loopTimer);
+    if (this.coalesceTimer) clearTimeout(this.coalesceTimer);
+    this.metrics.flushHourlySummary();
     this.bridge.close();
   }
 
@@ -98,6 +114,7 @@ export class AutonomousAgent {
     }
     this.sessionMessages = [];
     this.sessionTurnCount = 0;
+    this.lastBaseline = null;
   }
 
   private ensureSessionInitialized(): void {
@@ -108,30 +125,84 @@ export class AutonomousAgent {
       { role: 'user', content: buildSessionAnchorPrompt(this.memory.data, outlines) },
       {
         role: 'assistant',
-        content: '{"thought":"明白啦，我会记住当前目标和大纲，开始行动！","chat":"","action":"idle","params":{"seconds":1}}',
+        content: '{"thought":"明白啦，我会记住当前目标和大纲，按事件自主行动！","chat":"","action":"idle","params":{"seconds":1}}',
       },
     ];
     this.sessionTurnCount = 0;
+    this.lastBaseline = null;
   }
 
-  private enterSleepMode(): void {
+  private async enterSleepMode(): Promise<void> {
     if (this.isSleeping) return;
     this.isSleeping = true;
     this.currentActionBusy = false;
-    this.pendingTrigger = null;
+    this.pendingTriggers.clear();
+    if (this.coalesceTimer) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+
+    // Human-like: if we had meaningful adventures before going to sleep, write a diary & compress once!
+    if (this.notableEventScore >= 3 && !this.isWritingDiary) {
+      await this.runDiarySummary('before_sleep');
+      if (!this.isCompressing) {
+        await this.runContextCompression('before_sleep');
+      }
+    }
+
     this.resetSession('entering sleep mode');
     this.bridge.sendAction('stop', {});
     this.bridge.sendChat('呼啊…忙完啦也没人陪小鲸鱼玩，先趴着打个盹，有小伙伴上线再叫我呀~');
     console.log('[Sleep] No active goal or player interaction for 30m. Entering 0-token sleep mode.');
   }
 
-  private wakeUp(reason: string): void {
+  private wakeUp(reason: string, category: string): void {
     this.lastGoalOrInteractionAt = Date.now();
+    this.consecutiveIdleCount = 0;
     if (!this.isSleeping) return;
     this.isSleeping = false;
     this.resetSession('waking up from sleep');
     console.log(`[Sleep] Waking up! Reason: ${reason}`);
-    this.scheduleDecision(`刚刚睡醒唤醒：${reason}`);
+    this.queueEvent(`唤醒:${reason}`, category, true);
+  }
+
+  /**
+   * Coalesces non-urgent events within COALESCE_WINDOW_MS (850ms) so concurrent chats & action results
+   * become a single turn with zero duplication. Urgent events (danger, direct shout) fire immediately.
+   */
+  private queueEvent(tag: string, category: string, urgent = false): void {
+    if (this.isSleeping) return;
+    this.pendingTriggers.add(tag);
+    if (urgent || this.pendingTriggerCategory === 'event') {
+      this.pendingTriggerCategory = category;
+    }
+
+    if (this.isThinking) return;
+
+    if (urgent) {
+      if (this.coalesceTimer) {
+        clearTimeout(this.coalesceTimer);
+        this.coalesceTimer = null;
+      }
+      this.flushQueuedEvents();
+      return;
+    }
+
+    if (!this.coalesceTimer) {
+      this.coalesceTimer = setTimeout(() => {
+        this.coalesceTimer = null;
+        this.flushQueuedEvents();
+      }, COALESCE_WINDOW_MS);
+    }
+  }
+
+  private flushQueuedEvents(): void {
+    if (this.isSleeping || this.isThinking || this.pendingTriggers.size === 0) return;
+    const summary = Array.from(this.pendingTriggers).slice(0, 4).join(' + ');
+    const category = this.pendingTriggerCategory;
+    this.pendingTriggers.clear();
+    this.pendingTriggerCategory = 'event';
+    void this.runTacticalDecision(summary, category);
   }
 
   private handleBridgeMessage(msg: BridgeMessage): void {
@@ -159,14 +230,28 @@ export class AutonomousAgent {
 
     this.currentActionBusy = state.self.currentAction !== 'idle';
 
+    // Track day/night transitions (like a real human noticing dusk/dawn!)
+    if (this.lastIsDay !== null && this.lastIsDay !== state.self.isDay) {
+      const phase = state.self.isDay ? '天亮了' : '天黑了';
+      this.notableEventScore += 1;
+      if (!this.isSleeping && !this.currentActionBusy) {
+        this.queueEvent(phase, 'day_cycle', false);
+      }
+      // Natural human rhythm: at dusk or dawn, if we had a busy period and >= 1h since last diary, write diary!
+      if (!this.isSleeping) {
+        this.maybeRunEventDrivenMaintenance('day_cycle');
+      }
+    }
+    this.lastIsDay = state.self.isDay;
+
     // Layer 1: 0-token Survival Reflex Layer (always active even while sleeping!)
     this.runReflexes(state);
 
-    // Detect nearby real players -> counts as player presence/interaction and wakes up from sleep!
+    // Nearby real player presence wakes from sleep & keeps interaction timer alive
     const nearbyPlayer = (state.nearbyEntities ?? []).find((e) => e.category === 'player');
     if (nearbyPlayer) {
       if (this.isSleeping) {
-        this.wakeUp(`附近有玩家 ${nearbyPlayer.name} 靠近`);
+        this.wakeUp(`附近有玩家${nearbyPlayer.name}`, 'player_nearby');
         return;
       }
       this.lastGoalOrInteractionAt = Date.now();
@@ -176,7 +261,7 @@ export class AutonomousAgent {
 
     if (this.lastDecisionAt === 0 && state.self.alive) {
       this.lastGoalOrInteractionAt = Date.now();
-      this.scheduleDecision('刚进入服务器世界，开始自主生存冒险');
+      this.queueEvent('刚进入服务器', 'join', true);
     }
   }
 
@@ -200,7 +285,7 @@ export class AutonomousAgent {
         distance: 18,
       });
       if (!this.isSleeping) {
-        this.scheduleDecision(`紧急危急：血量仅剩${self.health}，附近有${nearbyHostile.name}，已先触发逃跑`);
+        this.queueEvent(`危急:血量${self.health}遇${nearbyHostile.name}`, 'danger', true);
       }
       return;
     }
@@ -223,34 +308,38 @@ export class AutonomousAgent {
     if (ev.sender && ev.sender.toLowerCase() === lowerBot) return;
     if (text.toLowerCase().startsWith(`<${lowerBot}>`)) return;
 
-    // Detect another player joining the server -> immediately wake up from sleep!
+    // Player joined server -> wake up from sleep!
     if (ev.subtype === 'game_message' && PLAYER_JOIN_RE.test(text) && !text.toLowerCase().includes(lowerBot)) {
       this.memory.addChat('服务器', text);
       this.unreadChatBuffer.push(`[系统] ${text}`);
       this.lastGoalOrInteractionAt = Date.now();
+      this.notableEventScore += 1;
       console.log(`[Server] Player joined detected: ${text}`);
       if (this.isSleeping) {
-        this.wakeUp(`有其他玩家上线了: ${text}`);
+        this.wakeUp('有玩家上线', 'player_join');
       } else {
-        this.scheduleDecision(`有玩家上线了: ${text}`);
+        this.queueEvent('玩家上线', 'player_join', false);
       }
       return;
     }
 
     this.memory.addChat(ev.sender || '服务器', text);
-    this.unreadChatBuffer.push(`[${ev.sender || '系统'}] ${text}`);
+    this.unreadChatBuffer.push(`${ev.sender ? `${ev.sender}: ` : ''}${text}`);
     if (this.unreadChatBuffer.length > 8) {
       this.unreadChatBuffer = this.unreadChatBuffer.slice(-8);
     }
-    this.hadActivitySinceDiary = true;
     console.log(`[Chat] ${ev.sender || 'Game'}: ${text}`);
 
     if (ev.subtype === 'player_chat' || text.includes('<')) {
       this.lastGoalOrInteractionAt = Date.now();
+      this.lastPlayerChatReceivedAt = Date.now();
+      this.notableEventScore += 2;
+      const isDirectCall = text.toLowerCase().includes(lowerBot) || text.includes('鲸鱼') || text.includes('大白饭');
       if (this.isSleeping) {
-        this.wakeUp(`收到玩家聊天: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
+        this.wakeUp('玩家聊天', 'player_chat');
       } else {
-        this.scheduleDecision(`收到玩家聊天消息: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
+        // Don't repeat chat body in trigger tag — it's already in unreadChatBuffer!
+        this.queueEvent(isDirectCall ? '玩家直接喊话' : '玩家聊天', 'player_chat', isDirectCall);
       }
     }
   }
@@ -260,11 +349,20 @@ export class AutonomousAgent {
 
     console.log(`[ActionResult] ${ev.action} -> ${ev.status}: ${ev.detail}`);
     this.currentActionBusy = false;
-    this.hadActivitySinceDiary = true;
     this.memory.attachResultToLastHistory(`${ev.status}: ${ev.detail}`);
 
+    if (ev.status === 'completed' && ev.action !== 'idle') {
+      this.notableEventScore += 1;
+      this.consecutiveIdleCount = 0;
+    }
+
     if (this.isSleeping) return;
-    this.scheduleDecision(`上一步动作 ${ev.action} 结束(${ev.status}: ${ev.detail})，决定下一步`);
+    const isFailure = ev.status === 'failed' || ev.status === 'stuck' || ev.status === 'timeout';
+    this.queueEvent(
+      `动作${ev.status}:${ev.action}(${ev.detail.slice(0, 40)})`,
+      isFailure ? 'action_issue' : 'action_done',
+      false,
+    );
   }
 
   private onGameEvent(ev: GameEvent): void {
@@ -272,21 +370,49 @@ export class AutonomousAgent {
     if (ev.event === 'joined') {
       this.bridge.requestState();
     } else if (ev.event === 'damaged') {
-      this.hadActivitySinceDiary = true;
+      this.notableEventScore += 1;
       if (!this.isSleeping) {
-        this.scheduleDecision(`刚刚受到伤害(-${ev.amount ?? '?'} HP，当前剩余 ${ev.health ?? '?'} HP)`);
+        this.queueEvent(`受伤-${ev.amount ?? '?'}HP`, 'danger', true);
       }
     } else if (ev.event === 'death') {
       this.memory.data.deathCount += 1;
-      this.memory.addNote(`不幸阵亡了（累计第${this.memory.data.deathCount}次），下次要更小心！`);
+      this.memory.addNote(`不幸阵亡了（累计第${this.memory.data.deathCount}次）`);
       this.currentActionBusy = false;
-      this.hadActivitySinceDiary = true;
+      this.notableEventScore += 4;
     } else if (ev.event === 'respawn') {
       this.bridge.requestState();
       if (!this.isSleeping) {
-        this.scheduleDecision('刚刚复活重生，需要重新整理状态和物资');
-        void this.runStrategicPlanner(true);
+        this.queueEvent('复活重生', 'respawn', true);
+        void this.runStrategicPlanner('respawn', true);
       }
+    }
+  }
+
+  private isGoalFresh(now: number): boolean {
+    const g = this.memory.data.currentGoal;
+    if (!g) return false;
+    const maxStale = g.source === 'player' ? STALE_PLAYER_GOAL_MS : STALE_SELF_GOAL_MS;
+    if (now - g.updatedAt > maxStale) {
+      console.log(`[Goal] Goal "${g.title}" had no progress for ${Math.round((now - g.updatedAt) / 60000)}m; clearing stale goal so it won't block sleep.`);
+      this.memory.applyGoalUpdate({ status: 'done' });
+      return false;
+    }
+    return true;
+  }
+
+  private maybeRunEventDrivenMaintenance(trigger: string): void {
+    const now = Date.now();
+    const diaryDue = now - this.memory.data.lastDiaryAt >= this.config.diaryIntervalMs;
+    if (!this.isWritingDiary && diaryDue && this.notableEventScore >= 4) {
+      void this.runDiarySummary(trigger).then(() => {
+        // Naturally fuse compression after writing a diary if enough time/notes accumulated
+        const compressDue =
+          Date.now() - this.memory.data.lastCompressAt >= this.config.compressIntervalMs ||
+          this.memory.data.notes.length >= 10;
+        if (!this.isCompressing && compressDue) {
+          void this.runContextCompression('post_diary');
+        }
+      });
     }
   }
 
@@ -297,72 +423,42 @@ export class AutonomousAgent {
 
     const now = Date.now();
 
-    // If an active goal exists, keep the activity timer alive
-    if (this.memory.data.currentGoal !== null) {
+    // Only a fresh, progressing goal keeps the sleep timer alive (stale goals expire automatically!)
+    if (this.isGoalFresh(now)) {
       this.lastGoalOrInteractionAt = now;
     }
 
-    // 30-minute idle sleep check: no goal AND no player interaction -> 0-token rest mode
+    // 30-minute idle sleep check -> 0-token rest mode
     if (
       !this.isSleeping &&
       this.memory.data.currentGoal === null &&
       now - this.lastGoalOrInteractionAt >= this.config.idleSleepMs
     ) {
-      this.enterSleepMode();
+      void this.enterSleepMode();
       return;
     }
 
-    // While sleeping, consume ZERO LLM tokens!
     if (this.isSleeping) return;
 
-    // 1. Hourly local diary summarization
-    if (
-      !this.isWritingDiary &&
-      this.hadActivitySinceDiary &&
-      now - this.memory.data.lastDiaryAt >= this.config.diaryIntervalMs
-    ) {
-      void this.runDiarySummary();
+    // Event-driven diary/compression check (only runs if time is due AND notable events happened!)
+    this.maybeRunEventDrivenMaintenance('notable_events');
+
+    // Initial strategic plan once shortly after joining if not yet run
+    if (!this.isPlanning && this.lastPlanAt === 0 && this.lastDecisionAt > 0 && now - this.lastDecisionAt > 20000) {
+      void this.runStrategicPlanner('initial', false);
     }
 
-    // 2. 2-hour working context compression (also resets multi-turn session cleanly)
-    if (
-      !this.isCompressing &&
-      now - this.memory.data.lastCompressAt >= this.config.compressIntervalMs
-    ) {
-      void this.runContextCompression();
+    // IMPORTANT: While an action is actively progressing normally, DO NOT poll DeepSeek!
+    // Only wake up locally if she is completely idle (with backoff if repeatedly idling).
+    if (!this.currentActionBusy && !this.isThinking && this.pendingTriggers.size === 0) {
+      const backoffMs = Math.min(
+        60000,
+        this.config.decisionIntervalMs * Math.pow(1.6, Math.min(this.consecutiveIdleCount, 4)),
+      );
+      if (now - this.lastDecisionAt >= backoffMs) {
+        this.queueEvent('空闲自主决策', 'idle', false);
+      }
     }
-
-    // 3. Periodic strategic planning with deepseek-reasoner
-    if (
-      !this.isPlanning &&
-      (this.lastPlanAt === 0
-        ? now - this.lastDecisionAt > 25000 && this.lastDecisionAt > 0
-        : now - this.lastPlanAt >= this.config.plannerIntervalMs)
-    ) {
-      void this.runStrategicPlanner(false);
-    }
-
-    // 4. Autonomous tactical check-in
-    const elapsed = now - this.lastDecisionAt;
-    const neededInterval = this.currentActionBusy
-      ? this.config.busyCheckIntervalMs
-      : this.config.decisionIntervalMs;
-
-    if (!this.isThinking && elapsed >= neededInterval) {
-      const reason = this.currentActionBusy
-        ? `巡检(执行中:${state.self.currentAction})`
-        : '空闲，自主推进目标或生存';
-      this.scheduleDecision(reason);
-    }
-  }
-
-  private scheduleDecision(reason: string): void {
-    if (this.isSleeping) return;
-    if (this.isThinking) {
-      this.pendingTrigger = reason;
-      return;
-    }
-    void this.runTacticalDecision(reason);
   }
 
   private loadRecalledDiary(query: string): boolean {
@@ -376,7 +472,7 @@ export class AutonomousAgent {
     return true;
   }
 
-  private async runTacticalDecision(reason: string): Promise<void> {
+  private async runTacticalDecision(triggerSummary: string, triggerCategory: string): Promise<void> {
     if (this.isSleeping) return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self || !state.self.alive) return;
@@ -385,21 +481,24 @@ export class AutonomousAgent {
     this.lastDecisionAt = Date.now();
 
     try {
-      // Rotate multi-turn session when it hits sessionMaxTurns so context stays bounded
       if (this.sessionTurnCount >= this.config.sessionMaxTurns) {
         this.resetSession(`reached ${this.config.sessionMaxTurns} turns`);
+        // Naturally compress memory on session rotation if enough notes accumulated
+        if (!this.isCompressing && this.memory.data.notes.length >= 10) {
+          await this.runContextCompression('session_rotate');
+        }
       }
       this.ensureSessionInitialized();
 
       const newChats = this.unreadChatBuffer.splice(0);
-      const turnContent = buildTurnDeltaPrompt(
+      const { text: turnContent, baseline } = buildTurnDeltaPrompt(
         state,
-        reason,
+        triggerSummary,
         this.memory.data.currentGoal,
         newChats,
         this.recalledDiaryText,
+        this.lastBaseline,
       );
-      // Clear recalled diary immediately after injecting it once
       this.recalledDiaryText = null;
 
       const userMsg: ChatMessage = { role: 'user', content: turnContent };
@@ -408,7 +507,7 @@ export class AutonomousAgent {
       const result = await this.llm.completeJsonWithRaw<TacticalDecision>(
         this.config.chatModel,
         requestMessages,
-        { maxTokens: 380, temperature: 0.75 },
+        { maxTokens: 360, temperature: 0.75 },
       );
 
       if (!result || !result.parsed.action) {
@@ -416,13 +515,20 @@ export class AutonomousAgent {
         return;
       }
 
-      // Append turn to sessionMessages so the ENTIRE prefix hits DeepSeek KV Cache on the next turn!
+      this.metrics.recordLlmCall(
+        'tactical',
+        triggerCategory,
+        result.usage.cacheHit,
+        result.usage.cacheMiss,
+        result.usage.output,
+      );
+
       this.sessionMessages.push(userMsg, { role: 'assistant', content: result.rawContent });
       this.sessionTurnCount += 1;
+      this.lastBaseline = baseline;
 
       const decision = result.parsed;
-      this.hadActivitySinceDiary = true;
-      console.log(`[DeepSeek] thought="${decision.thought}" action=${decision.action} params=${JSON.stringify(decision.params ?? {})}`);
+      console.log(`[DeepSeek] (${triggerCategory}) thought="${decision.thought}" action=${decision.action} params=${JSON.stringify(decision.params ?? {})}`);
 
       if (decision.goalUpdate) {
         const goalLog = this.memory.applyGoalUpdate(decision.goalUpdate);
@@ -430,12 +536,19 @@ export class AutonomousAgent {
           console.log(`[Goal] ${goalLog}`);
           if (decision.goalUpdate.status === 'set' || decision.goalUpdate.status === 'progress') {
             this.lastGoalOrInteractionAt = Date.now();
+          } else if (decision.goalUpdate.status === 'done') {
+            this.notableEventScore += 3;
+            // Completing a goal is a natural human milestone to refresh strategic plan!
+            if (Date.now() - this.lastPlanAt >= this.config.plannerIntervalMs) {
+              void this.runStrategicPlanner('goal_done', false);
+            }
           }
         }
       }
 
       if (decision.memoryNote) {
         this.memory.addNote(decision.memoryNote);
+        this.notableEventScore += 1;
       }
 
       if (decision.recallDiary && decision.recallDiary.trim().length > 0) {
@@ -444,12 +557,16 @@ export class AutonomousAgent {
 
       if (decision.chat && decision.chat.trim().length > 0) {
         const cleanChat = decision.chat.trim();
-        const isReplyingToPlayer = reason.startsWith('收到玩家聊天消息') || reason.startsWith('有玩家上线');
+        const isReplyingToPlayer = triggerCategory === 'player_chat' || triggerCategory === 'player_join';
         const now = Date.now();
         if (!cleanChat.startsWith('/') && (isReplyingToPlayer || now - this.lastChatSentAt >= this.config.chatCooldownMs)) {
           this.bridge.sendChat(cleanChat);
           this.memory.addChat(this.config.botUsername, cleanChat);
           this.lastChatSentAt = now;
+          if (this.lastPlayerChatReceivedAt !== null) {
+            this.metrics.recordPlayerReplyLatency(now - this.lastPlayerChatReceivedAt);
+            this.lastPlayerChatReceivedAt = null;
+          }
           console.log(`[Chat Out] ${cleanChat}`);
         }
       }
@@ -461,11 +578,17 @@ export class AutonomousAgent {
         const query = String(params.query ?? decision.recallDiary ?? '').trim();
         const ok = query ? this.loadRecalledDiary(query) : false;
         this.memory.addHistory(decision.thought || '', `recall_diary(${query})`);
-        this.memory.attachResultToLastHistory(ok ? 'loaded into context' : 'not found');
+        this.memory.attachResultToLastHistory(ok ? 'loaded' : 'not found');
         if (ok) {
-          this.pendingTrigger = `已调取日记 ${query} 的完整内容，请结合回忆决定下一步`;
+          this.queueEvent(`已调取日记:${query}`, 'diary_recall', true);
         }
         return;
+      }
+
+      if (actionName === 'idle') {
+        this.consecutiveIdleCount += 1;
+      } else {
+        this.consecutiveIdleCount = 0;
       }
 
       this.memory.addHistory(decision.thought || '', `${actionName}(${JSON.stringify(params)})`);
@@ -473,70 +596,73 @@ export class AutonomousAgent {
       this.bridge.sendAction(actionName, params);
     } finally {
       this.isThinking = false;
-      if (this.pendingTrigger && !this.isSleeping) {
-        const next = this.pendingTrigger;
-        this.pendingTrigger = null;
-        setTimeout(() => this.scheduleDecision(next), 1500);
+      if (this.pendingTriggers.size > 0 && !this.isSleeping) {
+        this.flushQueuedEvents();
       }
     }
   }
 
-  private async runDiarySummary(): Promise<void> {
+  private async runDiarySummary(trigger: string): Promise<void> {
     this.isWritingDiary = true;
-    console.log('[Diary] Writing hourly local survival diary...');
+    console.log(`[Diary] Writing local survival diary (trigger=${trigger}, score=${this.notableEventScore})...`);
     try {
       const messages = [
         { role: 'system' as const, content: buildDiarySystemPrompt(this.config) },
         { role: 'user' as const, content: buildDiaryUserPrompt(this.latestState, this.memory.data) },
       ];
-      const draft = await this.llm.completeJson<DiaryDraft>(this.config.chatModel, messages, {
-        maxTokens: 500,
+      const res = await this.llm.completeJsonWithRaw<DiaryDraft>(this.config.chatModel, messages, {
+        maxTokens: 480,
         temperature: 0.7,
       });
-      if (draft && draft.title && draft.content) {
-        const outline = this.diary.writeEntry(
-          draft.title,
-          Array.isArray(draft.keywords) ? draft.keywords : [],
-          draft.content,
-        );
-        this.memory.markDiarySaved();
-        this.hadActivitySinceDiary = false;
-        console.log(`[Diary] Saved ${outline.id}: ${outline.title} -> ${outline.file}`);
-      } else {
-        this.memory.markDiarySaved();
+      if (res) {
+        this.metrics.recordLlmCall('diary', trigger, res.usage.cacheHit, res.usage.cacheMiss, res.usage.output);
+        if (res.parsed.title && res.parsed.content) {
+          const outline = this.diary.writeEntry(
+            res.parsed.title,
+            Array.isArray(res.parsed.keywords) ? res.parsed.keywords : [],
+            res.parsed.content,
+          );
+          this.memory.markDiarySaved();
+          this.notableEventScore = 0;
+          console.log(`[Diary] Saved ${outline.id}: ${outline.title} -> ${outline.file}`);
+          return;
+        }
       }
+      this.memory.markDiarySaved();
     } finally {
       this.isWritingDiary = false;
     }
   }
 
-  private async runContextCompression(): Promise<void> {
+  private async runContextCompression(trigger: string): Promise<void> {
     this.isCompressing = true;
-    console.log('[Memory] Running 2-hour context compression to save tokens...');
+    console.log(`[Memory] Running event-driven context compression (trigger=${trigger})...`);
     try {
       const messages = [
         { role: 'system' as const, content: buildCompressSystemPrompt() },
         { role: 'user' as const, content: buildCompressUserPrompt(this.memory.data) },
       ];
-      const result = await this.llm.completeJson<CompressionResult>(this.config.chatModel, messages, {
-        maxTokens: 450,
+      const res = await this.llm.completeJsonWithRaw<CompressionResult>(this.config.chatModel, messages, {
+        maxTokens: 420,
         temperature: 0.3,
       });
-      if (result && typeof result.digest === 'string') {
-        const coreNotes = Array.isArray(result.coreNotes) ? result.coreNotes : this.memory.data.notes.slice(-8);
-        this.memory.applyCompression(result.digest, coreNotes);
-        console.log(`[Memory] Compressed! digest="${this.memory.data.compressedDigest}" notes=${this.memory.data.notes.length}`);
+      if (res) {
+        this.metrics.recordLlmCall('compress', trigger, res.usage.cacheHit, res.usage.cacheMiss, res.usage.output);
+        if (typeof res.parsed.digest === 'string') {
+          const coreNotes = Array.isArray(res.parsed.coreNotes) ? res.parsed.coreNotes : this.memory.data.notes.slice(-8);
+          this.memory.applyCompression(res.parsed.digest, coreNotes);
+          console.log(`[Memory] Compressed! digest="${this.memory.data.compressedDigest}" notes=${this.memory.data.notes.length}`);
+        }
       } else {
         this.memory.applyCompression(this.memory.data.compressedDigest, this.memory.data.notes.slice(-8));
       }
-      // Reset multi-turn session so the newly compressed anchor takes effect cleanly
-      this.resetSession('2-hour context compression completed');
+      this.resetSession(`context compressed (${trigger})`);
     } finally {
       this.isCompressing = false;
     }
   }
 
-  private async runStrategicPlanner(force: boolean): Promise<void> {
+  private async runStrategicPlanner(trigger: string, force: boolean): Promise<void> {
     if (this.isSleeping) return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self) return;
@@ -544,7 +670,7 @@ export class AutonomousAgent {
 
     this.isPlanning = true;
     this.lastPlanAt = Date.now();
-    console.log(`[Planner] Running long-term survival planning with ${this.config.reasonerModel}...`);
+    console.log(`[Planner] Running milestone strategic planning (trigger=${trigger}) with ${this.config.reasonerModel}...`);
 
     try {
       const outlines = this.diary.formatOutlinesForPrompt(15);
@@ -553,13 +679,16 @@ export class AutonomousAgent {
         { role: 'user' as const, content: buildPlannerUserPrompt(state, this.memory.data, outlines) },
       ];
 
-      const plan = await this.llm.completeJson<StrategicPlan>(this.config.reasonerModel, messages, {
+      const res = await this.llm.completeJsonWithRaw<StrategicPlan>(this.config.reasonerModel, messages, {
         maxTokens: 1400,
       });
 
-      if (plan && plan.summary && Array.isArray(plan.steps) && plan.steps.length > 0) {
-        this.memory.updatePlan(plan);
-        console.log(`[Planner] Updated plan: ${plan.summary} | Steps: ${plan.steps.join(' -> ')}`);
+      if (res) {
+        this.metrics.recordLlmCall('planner', trigger, res.usage.cacheHit, res.usage.cacheMiss, res.usage.output);
+        if (res.parsed.summary && Array.isArray(res.parsed.steps) && res.parsed.steps.length > 0) {
+          this.memory.updatePlan(res.parsed);
+          console.log(`[Planner] Updated plan: ${res.parsed.summary} | Steps: ${res.parsed.steps.join(' -> ')}`);
+        }
       }
     } finally {
       this.isPlanning = false;

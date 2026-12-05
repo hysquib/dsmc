@@ -25,9 +25,16 @@ interface DeepSeekApiResponse {
   };
 }
 
+export interface TokenUsageCounts {
+  cacheHit: number;
+  cacheMiss: number;
+  output: number;
+}
+
 export interface CompletionWithRaw<T> {
   parsed: T;
   rawContent: string;
+  usage: TokenUsageCounts;
 }
 
 export class DeepSeekClient {
@@ -85,13 +92,14 @@ export class DeepSeekClient {
         return null;
       }
 
+      const hit = data.usage?.prompt_cache_hit_tokens ?? 0;
+      const miss = data.usage?.prompt_cache_miss_tokens ?? (data.usage?.prompt_tokens ?? 0);
+      const out = data.usage?.completion_tokens ?? 0;
       if (data.usage) {
-        const hit = data.usage.prompt_cache_hit_tokens ?? 0;
-        const miss = data.usage.prompt_cache_miss_tokens ?? 0;
-        const totalIn = hit + miss || data.usage.prompt_tokens || 0;
+        const totalIn = hit + miss;
         const pct = totalIn > 0 ? Math.round((hit / totalIn) * 100) : 0;
         console.log(
-          `[TokenUsage] model=${model} cacheHit=${hit}/${totalIn} (${pct}%) out=${data.usage.completion_tokens ?? 0}`,
+          `[TokenUsage] model=${model} cacheHit=${hit}/${totalIn} (${pct}%) out=${out}`,
         );
       }
 
@@ -103,7 +111,7 @@ export class DeepSeekClient {
 
       const parsed = parseLooseJson<T>(content);
       if (!parsed) return null;
-      return { parsed, rawContent: content };
+      return { parsed, rawContent: content, usage: { cacheHit: hit, cacheMiss: miss, output: out } };
     } catch (err) {
       console.error(`[DeepSeek] Request failed (${model}):`, err instanceof Error ? err.message : err);
       return null;
