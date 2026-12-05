@@ -4,6 +4,7 @@ import type { ActiveGoal, GoalUpdate, StrategicPlan, Vec3 } from './types.js';
 
 export interface HistoryEntry {
   time: string;
+  actionId?: string;
   thought: string;
   action: string;
   result?: string;
@@ -101,9 +102,10 @@ export class MemoryStore {
     this.save();
   }
 
-  public addHistory(thought: string, action: string): HistoryEntry {
+  public addHistory(thought: string, action: string, actionId?: string): HistoryEntry {
     const entry: HistoryEntry = {
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      actionId,
       thought: thought.slice(0, 90),
       action: action.slice(0, 90),
     };
@@ -115,12 +117,28 @@ export class MemoryStore {
     return entry;
   }
 
-  public attachResultToLastHistory(result: string): void {
+  public attachResultByActionId(actionId: string | undefined, result: string): boolean {
+    if (actionId) {
+      for (let i = this.data.recentHistory.length - 1; i >= 0; i--) {
+        if (this.data.recentHistory[i].actionId === actionId) {
+          this.data.recentHistory[i].result = result.slice(0, 100);
+          this.save();
+          return true;
+        }
+      }
+      return false;
+    }
     const last = this.data.recentHistory[this.data.recentHistory.length - 1];
-    if (last) {
+    if (last && !last.result) {
       last.result = result.slice(0, 100);
       this.save();
+      return true;
     }
+    return false;
+  }
+
+  public attachResultToLastHistory(result: string): void {
+    this.attachResultByActionId(undefined, result);
   }
 
   public addChat(sender: string, message: string): void {
@@ -177,19 +195,54 @@ export class MemoryStore {
       this.save();
       return doneTitle ? `已完成目标: ${doneTitle}` : '已清空目标';
     }
+    if (update.status === 'expire') {
+      const expiredTitle = this.data.currentGoal?.title ?? '';
+      if (this.data.currentGoal) {
+        this.data.currentGoal.status = 'expired';
+        this.data.currentGoal.updatedAt = now;
+        this.addNote(`目标超时暂停/未完成: ${expiredTitle} (${this.data.currentGoal.progress})`);
+      }
+      this.data.currentGoal = null;
+      this.save();
+      return expiredTitle ? `目标超时过期: ${expiredTitle}` : null;
+    }
+    if (update.status === 'pause' && this.data.currentGoal) {
+      this.data.currentGoal.status = 'paused';
+      if (update.progress) {
+        this.data.currentGoal.progress = update.progress.trim().slice(0, 80);
+      }
+      this.data.currentGoal.updatedAt = now;
+      this.save();
+      return `暂停目标: ${this.data.currentGoal.title} (${this.data.currentGoal.progress})`;
+    }
+    if (update.status === 'resume' && this.data.currentGoal) {
+      this.data.currentGoal.status = 'active';
+      this.data.currentGoal.updatedAt = now;
+      this.save();
+      return `恢复目标: ${this.data.currentGoal.title}`;
+    }
     if (update.status === 'set' && update.title && update.title.trim()) {
       this.data.currentGoal = {
         title: update.title.trim().slice(0, 80),
         source: update.source === 'player' ? 'player' : 'self',
+        status: 'active',
         progress: (update.progress ?? '刚开始').trim().slice(0, 80),
+        targetCount: update.targetCount,
+        currentCount: update.currentCount ?? 0,
         createdAt: now,
         updatedAt: now,
       };
       this.save();
       return `设定新目标(${this.data.currentGoal.source}): ${this.data.currentGoal.title}`;
     }
-    if (update.status === 'progress' && this.data.currentGoal && update.progress) {
-      this.data.currentGoal.progress = update.progress.trim().slice(0, 80);
+    if (update.status === 'progress' && this.data.currentGoal) {
+      this.data.currentGoal.status = 'active';
+      if (update.progress) {
+        this.data.currentGoal.progress = update.progress.trim().slice(0, 80);
+      }
+      if (typeof update.currentCount === 'number') {
+        this.data.currentGoal.currentCount = update.currentCount;
+      }
       this.data.currentGoal.updatedAt = now;
       this.save();
       return `更新目标进度: ${this.data.currentGoal.progress}`;

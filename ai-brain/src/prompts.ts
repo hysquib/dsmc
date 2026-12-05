@@ -55,6 +55,7 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
   - fs_back: 花柠星图「返回上次位置」。params: {}
   - fs_add_marker / fs_remove_marker: 在当前位置添加或删除星图标记。params: { "name": "...", "shared"?: false } / { "target": "标记名" }
   - fs_nav_death: 开启指向最近死亡点的导航。params: {}
+- keep_current: 保持当前正在执行的动作不打断（例如一边砍树/赶路一边回玩家一句聊天）。params: {}
 - idle: 原地休息几秒。params: { "seconds": 2~8 }
 
 【输出格式】

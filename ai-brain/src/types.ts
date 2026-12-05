@@ -128,16 +128,21 @@ export type BridgeMessage =
 export interface ActiveGoal {
   title: string;
   source: 'player' | 'self';
+  status: 'active' | 'paused' | 'expired';
   progress: string;
+  targetCount?: number;
+  currentCount?: number;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface GoalUpdate {
-  status: 'set' | 'progress' | 'done';
+  status: 'set' | 'progress' | 'pause' | 'resume' | 'done' | 'expire';
   title?: string;
   source?: 'player' | 'self';
   progress?: string;
+  targetCount?: number;
+  currentCount?: number;
 }
 
 export interface TacticalDecision {
