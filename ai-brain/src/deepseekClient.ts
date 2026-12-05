@@ -5,6 +5,13 @@ export interface ChatMessage {
   content: string;
 }
 
+interface DeepSeekUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+}
+
 interface DeepSeekApiResponse {
   choices?: Array<{
     message?: {
@@ -12,9 +19,15 @@ interface DeepSeekApiResponse {
       reasoning_content?: string;
     };
   }>;
+  usage?: DeepSeekUsage;
   error?: {
     message?: string;
   };
+}
+
+export interface CompletionWithRaw<T> {
+  parsed: T;
+  rawContent: string;
 }
 
 export class DeepSeekClient {
@@ -25,6 +38,15 @@ export class DeepSeekClient {
     messages: ChatMessage[],
     options: { maxTokens?: number; temperature?: number; useJsonFormat?: boolean } = {},
   ): Promise<T | null> {
+    const res = await this.completeJsonWithRaw<T>(model, messages, options);
+    return res ? res.parsed : null;
+  }
+
+  public async completeJsonWithRaw<T>(
+    model: string,
+    messages: ChatMessage[],
+    options: { maxTokens?: number; temperature?: number; useJsonFormat?: boolean } = {},
+  ): Promise<CompletionWithRaw<T> | null> {
     if (!this.config.deepseekApiKey) {
       return null;
     }
@@ -33,10 +55,9 @@ export class DeepSeekClient {
     const body: Record<string, unknown> = {
       model,
       messages,
-      max_tokens: options.maxTokens ?? (isReasoner ? 1600 : 500),
+      max_tokens: options.maxTokens ?? (isReasoner ? 1600 : 420),
     };
 
-    // deepseek-reasoner ignores/rejects temperature & response_format on some endpoints; keep it clean
     if (!isReasoner) {
       body.temperature = options.temperature ?? 0.7;
       if (options.useJsonFormat !== false) {
@@ -64,13 +85,25 @@ export class DeepSeekClient {
         return null;
       }
 
+      if (data.usage) {
+        const hit = data.usage.prompt_cache_hit_tokens ?? 0;
+        const miss = data.usage.prompt_cache_miss_tokens ?? 0;
+        const totalIn = hit + miss || data.usage.prompt_tokens || 0;
+        const pct = totalIn > 0 ? Math.round((hit / totalIn) * 100) : 0;
+        console.log(
+          `[TokenUsage] model=${model} cacheHit=${hit}/${totalIn} (${pct}%) out=${data.usage.completion_tokens ?? 0}`,
+        );
+      }
+
       const content = data.choices?.[0]?.message?.content?.trim();
       if (!content) {
         console.warn('[DeepSeek] Empty response content');
         return null;
       }
 
-      return parseLooseJson<T>(content);
+      const parsed = parseLooseJson<T>(content);
+      if (!parsed) return null;
+      return { parsed, rawContent: content };
     } catch (err) {
       console.error(`[DeepSeek] Request failed (${model}):`, err instanceof Error ? err.message : err);
       return null;
@@ -84,7 +117,6 @@ function parseLooseJson<T>(text: string): T | null {
   try {
     return JSON.parse(text) as T;
   } catch {
-    // Extract first {...} JSON object block if wrapped in markdown fences
     const match = text.match(/\{[\s\S]*\}/);
     if (!match) {
       console.warn('[DeepSeek] Could not extract JSON from:', text.slice(0, 200));

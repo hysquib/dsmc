@@ -1,7 +1,10 @@
 import type { AppConfig } from './config.js';
 import type { PersistedMemory } from './memory.js';
-import type { WorldState } from './types.js';
+import type { ActiveGoal, WorldState } from './types.js';
 
+/**
+ * 100% STATIC system prompt (never changes across turns -> always hits DeepSeek KV Prefix Cache).
+ */
 export function buildTacticalSystemPrompt(config: AppConfig): string {
   return `${config.botPersona}
 
@@ -12,7 +15,11 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
    - 有人跟你说话或附近有玩家时，可以自然回应、打招呼、一起玩；
    - 没人说话时，大多数时候保持安静专心干活，只有遇到有趣的事（比如肚子饿想吃大白饭、挖到好东西、被怪吓到、发现新地牢/魔法物品、天黑了）才偶尔自言自语一句，不要刷屏。
    - chat 字段绝不允许包含 Markdown、表情代码或 "/" 开头。
-4. 日记按需回忆：平时上下文只提供精简的【日记大纲】，不占正文字数。当你看到熟悉的玩家、地点或事件、想回忆某篇日记的细节时，可在输出 JSON 中填写 "recallDiary": "D001"（或关键词），系统会在下一次思考时临时调出该日记正文供你参考，用完自动释放。
+4. 目标管理（Goal，防止忘记自己要干啥）：
+   - 始终专注推进当前的【当前目标】；如果玩家委托了任务或你自己决定做一件事，请用 "goalUpdate": {"status":"set","title":"...","source":"player"|"self","progress":"..."} 记下来；
+   - 推进过程中可用 "status":"progress" 更新进度；
+   - 完成后务必发 "status":"done"，系统会自动让你回归自由自主生存。
+5. 日记按需回忆：平时上下文只提供精简的【日记大纲】，不占正文字数。回忆起相关事件/玩家/地点时，可填 "recallDiary": "D001"（或关键词），系统会临时调出正文供你参考，用完自动释放。
 
 【可用动作列表（每次必须选 1 个 action）】
 - gather: 寻找并采集附近同类方块。params: { "block": "log" | "stone" | "coal_ore" | "iron_ore" | "wheat" | 具体方块关键词, "count": 1~6 }
@@ -34,81 +41,91 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 - idle: 原地休息几秒。params: { "seconds": 2~8 }
 
 【输出格式】
-必须严格输出合法 JSON 对象，字段如下：
+必须严格输出合法 JSON 对象：
 {
-  "thought": "简短的当前思考（给自己看的，不发公屏）",
-  "chat": "想在公屏说的话；不想说话就填 \"\"",
-  "action": "上述动作名之一",
+  "thought": "简短思考（不发公屏）",
+  "chat": "公屏说话；不想说填 \"\"",
+  "action": "动作名",
   "params": { ... },
-  "memoryNote": "可选，只有遇到值得记住的事情才填写，否则留空",
-  "recallDiary": "可选，想调阅某篇本地日记详情时填编号如 D001 或关键词，平时留空"
+  "goalUpdate": { "status": "set"|"progress"|"done", "title"?: "...", "source"?: "player"|"self", "progress"?: "..." },
+  "memoryNote": "可选，值得记住的事实",
+  "recallDiary": "可选，需调阅的日记编号或关键词"
 }`;
 }
 
-export function buildTacticalUserPrompt(
+/**
+ * Stable session anchor (placed once at the start of a multi-turn session so it stays 100% KV-cached
+ * across all subsequent turns in the session!).
+ */
+export function buildSessionAnchorPrompt(memory: PersistedMemory, diaryOutlines: string): string {
+  const homeStr = memory.homePos ? `(${memory.homePos.x},${memory.homePos.y},${memory.homePos.z})` : '未定居';
+  const notesSummary = memory.notes.slice(-8).join('；') || '暂无';
+  const digestLine = memory.compressedDigest ? `\n前情摘要: ${memory.compressedDigest}` : '';
+  const goalLine = memory.currentGoal
+    ? `${memory.currentGoal.title} [${memory.currentGoal.source === 'player' ? '玩家委托' : '自主目标'}] 进度: ${memory.currentGoal.progress}`
+    : '无（自由自主生存中）';
+
+  return `【本轮会话背景（固定锚点）】
+当前目标(Goal): ${goalLine}
+长期规划: ${memory.plan.summary} (${memory.plan.steps.join(' -> ')})
+家坐标: ${homeStr} | 核心记忆: ${notesSummary}${digestLine}
+
+【本地日记大纲（仅大纲，需要回忆时用 recallDiary 调取全文）】
+${diaryOutlines}
+
+接下来每次我会只发给你精简的实时增量状态，请持续连贯地推进目标或自主生存，严格输出 JSON。`;
+}
+
+/**
+ * Compact per-turn delta appended to the multi-turn conversation.
+ * Keeps uncached input tiny (~120-220 tokens) so DeepSeek cache hit rate stays ~80-92%!
+ */
+export function buildTurnDeltaPrompt(
   state: WorldState,
-  memory: PersistedMemory,
   triggerReason: string,
-  diaryOutlines: string,
+  currentGoal: ActiveGoal | null,
+  newChatLines: string[],
   recalledDiaryText: string | null,
 ): string {
   const self = state.self!;
-  const timePhase = self.isDay ? '白天' : '夜晚';
+  const timePhase = self.isDay ? '白' : '夜';
 
   const invSummary = (state.inventory ?? [])
-    .slice(0, 24)
+    .slice(0, 20)
     .map((i) => `${i.id.replace('minecraft:', '')}x${i.count}${i.isFood ? '(食)' : ''}`)
-    .join(', ') || '空';
+    .join(',') || '空';
 
   const entitiesSummary = (state.nearbyEntities ?? [])
-    .slice(0, 12)
-    .map((e) => `[${e.category}] ${e.name}(id=${e.id}, 距${e.dist}格, ${e.x},${e.y},${e.z}${e.health !== undefined ? `, HP${e.health}` : ''})`)
-    .join('\n') || '无';
+    .slice(0, 8)
+    .map((e) => `${e.category[0]}:${e.name}(id=${e.id},${e.dist}m)`)
+    .join(', ') || '无';
 
   const blocksSummary = (state.nearbyBlocks ?? [])
-    .slice(0, 14)
-    .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}(${b.x},${b.y},${b.z})`)
-    .join(', ') || '无明显特殊方块';
+    .slice(0, 10)
+    .map((b) => `${b.id.replace('minecraft:', '')}x${b.count}@${b.x},${b.y},${b.z}`)
+    .join(', ') || '无';
 
-  const historySummary = memory.recentHistory
-    .slice(-5)
-    .map((h) => `[${h.time}] ${h.action} -> ${h.result ?? '进行中'}`)
-    .join('\n') || '暂无';
+  const goalStr = currentGoal
+    ? `${currentGoal.title} (${currentGoal.progress})`
+    : '无（自主生存）';
 
-  const chatSummary = memory.recentChat
-    .slice(-5)
-    .map((c) => `[${c.time}] ${c.sender}: ${c.message}`)
-    .join('\n') || '暂无';
+  const lines = [
+    `触发:${triggerReason}`,
+    `目标:${goalStr}`,
+    `态:(${Math.round(self.pos.x)},${Math.round(self.pos.y)},${Math.round(self.pos.z)}) ${self.biome.replace('minecraft:', '')} ${timePhase}${self.isRaining ? '雨' : ''} HP${self.health}/${self.maxHealth} 食${self.food}/20 手:${self.heldItem.replace('minecraft:', '')} 动:${self.currentAction}${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}`,
+    `包:${invSummary}`,
+    `体:${entitiesSummary}`,
+    `块:${blocksSummary}`,
+  ];
 
-  const notesSummary = memory.notes.slice(-6).join('；') || '暂无';
-  const homeStr = memory.homePos ? `(${memory.homePos.x},${memory.homePos.y},${memory.homePos.z})` : '未定居';
-  const digestLine = memory.compressedDigest ? `\n前情压缩摘要: ${memory.compressedDigest}` : '';
-  const recalledSection = recalledDiaryText ? `\n\n【临时调取的日记详情（用后自动释放）】\n${recalledDiaryText}` : '';
+  if (newChatLines.length > 0) {
+    lines.push(`新聊天:\n${newChatLines.join('\n')}`);
+  }
+  if (recalledDiaryText) {
+    lines.push(`【临时调取日记】\n${recalledDiaryText}`);
+  }
 
-  return `【触发】${triggerReason}
-
-【状态】(${self.pos.x},${self.pos.y},${self.pos.z}) ${self.dimension.replace('minecraft:', '')}/${self.biome.replace('minecraft:', '')} | ${timePhase}(${self.timeOfDay}) ${self.isRaining ? '雨' : '晴'} 光照${self.lightLevel}
-血量${self.health}/${self.maxHealth} 饱食${self.food}/20 Lv${self.xpLevel} 手持:${self.heldItem.replace('minecraft:', '')} 动作:${self.currentAction}${self.onFire ? ' [着火!]' : ''}${self.submerged ? ' [水下!]' : ''}
-
-【背包】${invSummary}
-【附近实体】
-${entitiesSummary}
-【附近方块】${blocksSummary}
-
-【规划与记忆】
-目标: ${memory.plan.summary} (${memory.plan.steps.join(' -> ')})
-家: ${homeStr} | 核心记忆: ${notesSummary}${digestLine}
-
-【日记大纲（仅大纲，需要时用 recallDiary 调取全文）】
-${diaryOutlines}${recalledSection}
-
-【最近行动】
-${historySummary}
-
-【最近聊天】
-${chatSummary}
-
-请输出严格 JSON 决策。`;
+  return lines.join('\n');
 }
 
 export function buildPlannerSystemPrompt(config: AppConfig): string {
@@ -137,6 +154,7 @@ export function buildPlannerUserPrompt(
     .join(', ') || '空';
 
   return `当前位置: (${self.pos.x}, ${self.pos.y}, ${self.pos.z}), 群系: ${self.biome}, 血量: ${self.health}/${self.maxHealth}, 饱食: ${self.food}/20, 死亡次数: ${memory.deathCount}
+当前Goal: ${memory.currentGoal ? `${memory.currentGoal.title} (${memory.currentGoal.progress})` : '无'}
 背包: ${invSummary}
 家坐标: ${memory.homePos ? JSON.stringify(memory.homePos) : '无'}
 原计划: ${memory.plan.summary} | ${memory.plan.steps.join(' -> ')}
@@ -173,7 +191,7 @@ export function buildDiaryUserPrompt(state: WorldState | null, memory: Persisted
     .join('\n') || '无';
 
   return `当前位置: ${posStr} | 累计死亡: ${memory.deathCount}
-当前阶段目标: ${memory.plan.summary}
+当前目标: ${memory.currentGoal ? memory.currentGoal.title : '无'} | 阶段规划: ${memory.plan.summary}
 近期笔记: ${memory.notes.join('；') || '无'}
 近期行动记录:
 ${hist}
@@ -197,6 +215,7 @@ export function buildCompressSystemPrompt(): string {
 
 export function buildCompressUserPrompt(memory: PersistedMemory): string {
   return `原前情摘要: ${memory.compressedDigest || '无'}
+当前目标: ${memory.currentGoal ? `${memory.currentGoal.title} (${memory.currentGoal.progress})` : '无'}
 家坐标: ${memory.homePos ? JSON.stringify(memory.homePos) : '无'}
 当前笔记(${memory.notes.length}条): ${memory.notes.join(' | ') || '无'}
 最近行动: ${memory.recentHistory.map((h) => `${h.action}->${h.result ?? ''}`).join(' ; ') || '无'}

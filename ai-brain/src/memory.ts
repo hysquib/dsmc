@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { StrategicPlan, Vec3 } from './types.js';
+import type { ActiveGoal, GoalUpdate, StrategicPlan, Vec3 } from './types.js';
 
 export interface HistoryEntry {
   time: string;
@@ -17,6 +17,7 @@ export interface ChatRecord {
 
 export interface PersistedMemory {
   plan: StrategicPlan;
+  currentGoal: ActiveGoal | null;
   homePos: Vec3 | null;
   compressedDigest: string;
   notes: string[];
@@ -47,6 +48,7 @@ export class MemoryStore {
             summary: '刚进入世界，先收集木头、制作基础工具并寻找食物，天黑前找个安全的地方过夜。',
             steps: ['收集原木并合成木板、工作台和木镐', '挖石头升级石镐石剑', '寻找动物或农作物准备大白饭/食物', '天黑前挖个临时庇护所或做床'],
           },
+          currentGoal: parsed.currentGoal ?? null,
           homePos: parsed.homePos ?? null,
           compressedDigest: typeof parsed.compressedDigest === 'string' ? parsed.compressedDigest : '',
           notes: Array.isArray(parsed.notes) ? parsed.notes.slice(-20) : [],
@@ -66,6 +68,7 @@ export class MemoryStore {
         summary: '刚进入世界，先收集木头、制作基础工具并寻找食物，天黑前找个安全的地方过夜。',
         steps: ['收集原木并合成木板、工作台和木镐', '挖石头升级石镐石剑', '寻找动物或农作物准备大白饭/食物', '天黑前挖个临时庇护所或做床'],
       },
+      currentGoal: null,
       homePos: null,
       compressedDigest: '',
       notes: [],
@@ -164,5 +167,33 @@ export class MemoryStore {
     this.data.recentChat = this.data.recentChat.slice(-4);
     this.data.lastCompressAt = Date.now();
     this.save();
+  }
+
+  public applyGoalUpdate(update: GoalUpdate): string | null {
+    const now = Date.now();
+    if (update.status === 'done') {
+      const doneTitle = this.data.currentGoal?.title ?? update.title ?? '';
+      this.data.currentGoal = null;
+      this.save();
+      return doneTitle ? `已完成目标: ${doneTitle}` : '已清空目标';
+    }
+    if (update.status === 'set' && update.title && update.title.trim()) {
+      this.data.currentGoal = {
+        title: update.title.trim().slice(0, 80),
+        source: update.source === 'player' ? 'player' : 'self',
+        progress: (update.progress ?? '刚开始').trim().slice(0, 80),
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.save();
+      return `设定新目标(${this.data.currentGoal.source}): ${this.data.currentGoal.title}`;
+    }
+    if (update.status === 'progress' && this.data.currentGoal && update.progress) {
+      this.data.currentGoal.progress = update.progress.trim().slice(0, 80);
+      this.data.currentGoal.updatedAt = now;
+      this.save();
+      return `更新目标进度: ${this.data.currentGoal.progress}`;
+    }
+    return null;
   }
 }

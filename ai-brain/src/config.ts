@@ -11,6 +11,8 @@ export interface AppConfig {
   plannerIntervalMs: number;
   diaryIntervalMs: number;
   compressIntervalMs: number;
+  idleSleepMs: number;
+  sessionMaxTurns: number;
   chatCooldownMs: number;
   memoryPath: string;
 }
@@ -34,11 +36,13 @@ export function loadConfig(): AppConfig {
     reasonerModel: process.env.DEEPSEEK_REASONER_MODEL || 'deepseek-reasoner',
     botUsername: process.env.BOT_USERNAME || 'deepseek',
     botPersona: (process.env.BOT_PERSONA || '').trim() || DEFAULT_PERSONA,
-    decisionIntervalMs: parseIntEnv('DECISION_INTERVAL_MS', 4500),
-    busyCheckIntervalMs: parseIntEnv('BUSY_CHECK_INTERVAL_MS', 18000),
-    plannerIntervalMs: parseIntEnv('PLANNER_INTERVAL_MS', 600000),
+    decisionIntervalMs: parseIntEnv('DECISION_INTERVAL_MS', 8000),
+    busyCheckIntervalMs: parseIntEnv('BUSY_CHECK_INTERVAL_MS', 25000),
+    plannerIntervalMs: parseIntEnv('PLANNER_INTERVAL_MS', 900000),
     diaryIntervalMs: parseIntEnv('DIARY_INTERVAL_MS', 3600000),
     compressIntervalMs: parseIntEnv('COMPRESS_INTERVAL_MS', 7200000),
+    idleSleepMs: parseIntEnv('IDLE_SLEEP_MS', 1800000),
+    sessionMaxTurns: parseIntEnv('SESSION_MAX_TURNS', 24),
     chatCooldownMs: parseIntEnv('CHAT_COOLDOWN_MS', 12000),
     memoryPath: process.env.MEMORY_PATH || '/data/memory/memory.json',
   };

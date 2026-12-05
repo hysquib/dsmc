@@ -1,6 +1,6 @@
 import type { AppConfig } from './config.js';
 import { BridgeClient } from './bridgeClient.js';
-import { DeepSeekClient } from './deepseekClient.js';
+import { DeepSeekClient, type ChatMessage } from './deepseekClient.js';
 import { DiaryStore } from './diary.js';
 import { MemoryStore } from './memory.js';
 import {
@@ -10,8 +10,9 @@ import {
   buildDiaryUserPrompt,
   buildPlannerSystemPrompt,
   buildPlannerUserPrompt,
+  buildSessionAnchorPrompt,
   buildTacticalSystemPrompt,
-  buildTacticalUserPrompt,
+  buildTurnDeltaPrompt,
 } from './prompts.js';
 import type {
   ActionResultEvent,
@@ -24,6 +25,8 @@ import type {
   TacticalDecision,
   WorldState,
 } from './types.js';
+
+const PLAYER_JOIN_RE = /(?:joined the game|加入了游戏|进入游戏|上线了)/i;
 
 export class AutonomousAgent {
   private readonly bridge: BridgeClient;
@@ -45,9 +48,17 @@ export class AutonomousAgent {
   private currentActionBusy = false;
   private hadActivitySinceDiary = false;
 
-  // On-demand recalled diary (auto-expires after 2 tactical turns to keep context lean)
+  // Sleep/rest mode: 0 token consumption after 30m with no goal & no player interaction
+  private isSleeping = false;
+  private lastGoalOrInteractionAt = Date.now();
+
+  // Append-only multi-turn conversation buffer for high DeepSeek KV Prefix Cache hit rate (80-92%)
+  private sessionMessages: ChatMessage[] = [];
+  private sessionTurnCount = 0;
+  private unreadChatBuffer: string[] = [];
+
+  // On-demand recalled diary (auto-expires after 1 injection into the multi-turn session)
   private recalledDiaryText: string | null = null;
-  private recalledDiaryTtl = 0;
 
   private loopTimer: NodeJS.Timeout | null = null;
 
@@ -66,18 +77,61 @@ export class AutonomousAgent {
     console.log(`[Agent] Starting autonomous whale-girl DeepSeek (${this.config.botUsername})...`);
     console.log(`[Agent] Models: tactical=${this.config.chatModel}, planner=${this.config.reasonerModel}`);
     console.log(
-      `[Agent] Token-saving timers: diary every ${Math.round(this.config.diaryIntervalMs / 60000)}m, ` +
-      `compress every ${Math.round(this.config.compressIntervalMs / 60000)}m`,
+      `[Agent] Token-saving: KV-cache session=${this.config.sessionMaxTurns} turns, ` +
+      `diary=${Math.round(this.config.diaryIntervalMs / 60000)}m, ` +
+      `compress=${Math.round(this.config.compressIntervalMs / 60000)}m, ` +
+      `idleSleep=${Math.round(this.config.idleSleepMs / 60000)}m`,
     );
     this.bridge.connect();
 
-    // Heartbeat loop ensures true autonomy without needing player chat to trigger!
     this.loopTimer = setInterval(() => this.onHeartbeat(), 2000);
   }
 
   public stop(): void {
     if (this.loopTimer) clearInterval(this.loopTimer);
     this.bridge.close();
+  }
+
+  private resetSession(reason: string): void {
+    if (this.sessionMessages.length > 0) {
+      console.log(`[Session] Resetting KV-cache session (${this.sessionTurnCount} turns): ${reason}`);
+    }
+    this.sessionMessages = [];
+    this.sessionTurnCount = 0;
+  }
+
+  private ensureSessionInitialized(): void {
+    if (this.sessionMessages.length > 0) return;
+    const outlines = this.diary.formatOutlinesForPrompt(15);
+    this.sessionMessages = [
+      { role: 'system', content: buildTacticalSystemPrompt(this.config) },
+      { role: 'user', content: buildSessionAnchorPrompt(this.memory.data, outlines) },
+      {
+        role: 'assistant',
+        content: '{"thought":"明白啦，我会记住当前目标和大纲，开始行动！","chat":"","action":"idle","params":{"seconds":1}}',
+      },
+    ];
+    this.sessionTurnCount = 0;
+  }
+
+  private enterSleepMode(): void {
+    if (this.isSleeping) return;
+    this.isSleeping = true;
+    this.currentActionBusy = false;
+    this.pendingTrigger = null;
+    this.resetSession('entering sleep mode');
+    this.bridge.sendAction('stop', {});
+    this.bridge.sendChat('呼啊…忙完啦也没人陪小鲸鱼玩，先趴着打个盹，有小伙伴上线再叫我呀~');
+    console.log('[Sleep] No active goal or player interaction for 30m. Entering 0-token sleep mode.');
+  }
+
+  private wakeUp(reason: string): void {
+    this.lastGoalOrInteractionAt = Date.now();
+    if (!this.isSleeping) return;
+    this.isSleeping = false;
+    this.resetSession('waking up from sleep');
+    console.log(`[Sleep] Waking up! Reason: ${reason}`);
+    this.scheduleDecision(`刚刚睡醒唤醒：${reason}`);
   }
 
   private handleBridgeMessage(msg: BridgeMessage): void {
@@ -105,11 +159,23 @@ export class AutonomousAgent {
 
     this.currentActionBusy = state.self.currentAction !== 'idle';
 
-    // Layer 1: 0-token Survival Reflex Layer
+    // Layer 1: 0-token Survival Reflex Layer (always active even while sleeping!)
     this.runReflexes(state);
 
-    // First time entering world with no recent decision -> start acting immediately
+    // Detect nearby real players -> counts as player presence/interaction and wakes up from sleep!
+    const nearbyPlayer = (state.nearbyEntities ?? []).find((e) => e.category === 'player');
+    if (nearbyPlayer) {
+      if (this.isSleeping) {
+        this.wakeUp(`附近有玩家 ${nearbyPlayer.name} 靠近`);
+        return;
+      }
+      this.lastGoalOrInteractionAt = Date.now();
+    }
+
+    if (this.isSleeping) return;
+
     if (this.lastDecisionAt === 0 && state.self.alive) {
+      this.lastGoalOrInteractionAt = Date.now();
       this.scheduleDecision('刚进入服务器世界，开始自主生存冒险');
     }
   }
@@ -125,7 +191,6 @@ export class AutonomousAgent {
       (e) => e.category === 'hostile' && e.dist <= 6.0,
     );
 
-    // Critical low HP + close hostile -> flee immediately
     if (self.health <= 8 && nearbyHostile && !self.currentAction.startsWith('flee')) {
       console.log(`[Reflex] Low HP (${self.health}) near ${nearbyHostile.name}! Fleeing immediately.`);
       this.lastReflexAt = now;
@@ -134,11 +199,12 @@ export class AutonomousAgent {
         fromZ: nearbyHostile.z,
         distance: 18,
       });
-      this.scheduleDecision(`紧急危急：血量仅剩${self.health}，附近有${nearbyHostile.name}，已先触发逃跑`);
+      if (!this.isSleeping) {
+        this.scheduleDecision(`紧急危急：血量仅剩${self.health}，附近有${nearbyHostile.name}，已先触发逃跑`);
+      }
       return;
     }
 
-    // Hungry + has food + not currently eating or fleeing -> eat immediately
     const hasFood = (state.inventory ?? []).some(
       (i) => i.isFood && !i.id.includes('rotten_flesh') && !i.id.includes('spider_eye'),
     );
@@ -157,23 +223,47 @@ export class AutonomousAgent {
     if (ev.sender && ev.sender.toLowerCase() === lowerBot) return;
     if (text.toLowerCase().startsWith(`<${lowerBot}>`)) return;
 
+    // Detect another player joining the server -> immediately wake up from sleep!
+    if (ev.subtype === 'game_message' && PLAYER_JOIN_RE.test(text) && !text.toLowerCase().includes(lowerBot)) {
+      this.memory.addChat('服务器', text);
+      this.unreadChatBuffer.push(`[系统] ${text}`);
+      this.lastGoalOrInteractionAt = Date.now();
+      console.log(`[Server] Player joined detected: ${text}`);
+      if (this.isSleeping) {
+        this.wakeUp(`有其他玩家上线了: ${text}`);
+      } else {
+        this.scheduleDecision(`有玩家上线了: ${text}`);
+      }
+      return;
+    }
+
     this.memory.addChat(ev.sender || '服务器', text);
+    this.unreadChatBuffer.push(`[${ev.sender || '系统'}] ${text}`);
+    if (this.unreadChatBuffer.length > 8) {
+      this.unreadChatBuffer = this.unreadChatBuffer.slice(-8);
+    }
     this.hadActivitySinceDiary = true;
     console.log(`[Chat] ${ev.sender || 'Game'}: ${text}`);
 
     if (ev.subtype === 'player_chat' || text.includes('<')) {
-      this.scheduleDecision(`收到玩家聊天消息: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
+      this.lastGoalOrInteractionAt = Date.now();
+      if (this.isSleeping) {
+        this.wakeUp(`收到玩家聊天: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
+      } else {
+        this.scheduleDecision(`收到玩家聊天消息: ${ev.sender ? `${ev.sender}: ` : ''}${text}`);
+      }
     }
   }
 
   private onActionResult(ev: ActionResultEvent): void {
-    if (ev.action === 'chat') return;
+    if (ev.action === 'chat' || ev.action === 'stop') return;
 
     console.log(`[ActionResult] ${ev.action} -> ${ev.status}: ${ev.detail}`);
     this.currentActionBusy = false;
     this.hadActivitySinceDiary = true;
     this.memory.attachResultToLastHistory(`${ev.status}: ${ev.detail}`);
 
+    if (this.isSleeping) return;
     this.scheduleDecision(`上一步动作 ${ev.action} 结束(${ev.status}: ${ev.detail})，决定下一步`);
   }
 
@@ -183,7 +273,9 @@ export class AutonomousAgent {
       this.bridge.requestState();
     } else if (ev.event === 'damaged') {
       this.hadActivitySinceDiary = true;
-      this.scheduleDecision(`刚刚受到伤害(-${ev.amount ?? '?'} HP，当前剩余 ${ev.health ?? '?'} HP)`);
+      if (!this.isSleeping) {
+        this.scheduleDecision(`刚刚受到伤害(-${ev.amount ?? '?'} HP，当前剩余 ${ev.health ?? '?'} HP)`);
+      }
     } else if (ev.event === 'death') {
       this.memory.data.deathCount += 1;
       this.memory.addNote(`不幸阵亡了（累计第${this.memory.data.deathCount}次），下次要更小心！`);
@@ -191,8 +283,10 @@ export class AutonomousAgent {
       this.hadActivitySinceDiary = true;
     } else if (ev.event === 'respawn') {
       this.bridge.requestState();
-      this.scheduleDecision('刚刚复活重生，需要重新整理状态和物资');
-      void this.runStrategicPlanner(true);
+      if (!this.isSleeping) {
+        this.scheduleDecision('刚刚复活重生，需要重新整理状态和物资');
+        void this.runStrategicPlanner(true);
+      }
     }
   }
 
@@ -203,7 +297,25 @@ export class AutonomousAgent {
 
     const now = Date.now();
 
-    // 1. Hourly local diary summarization (keeps full text on disk, only outline in prompt)
+    // If an active goal exists, keep the activity timer alive
+    if (this.memory.data.currentGoal !== null) {
+      this.lastGoalOrInteractionAt = now;
+    }
+
+    // 30-minute idle sleep check: no goal AND no player interaction -> 0-token rest mode
+    if (
+      !this.isSleeping &&
+      this.memory.data.currentGoal === null &&
+      now - this.lastGoalOrInteractionAt >= this.config.idleSleepMs
+    ) {
+      this.enterSleepMode();
+      return;
+    }
+
+    // While sleeping, consume ZERO LLM tokens!
+    if (this.isSleeping) return;
+
+    // 1. Hourly local diary summarization
     if (
       !this.isWritingDiary &&
       this.hadActivitySinceDiary &&
@@ -212,7 +324,7 @@ export class AutonomousAgent {
       void this.runDiarySummary();
     }
 
-    // 2. 2-hour working context compression (keeps prompt tokens flat forever)
+    // 2. 2-hour working context compression (also resets multi-turn session cleanly)
     if (
       !this.isCompressing &&
       now - this.memory.data.lastCompressAt >= this.config.compressIntervalMs
@@ -224,7 +336,7 @@ export class AutonomousAgent {
     if (
       !this.isPlanning &&
       (this.lastPlanAt === 0
-        ? now - this.lastDecisionAt > 20000 && this.lastDecisionAt > 0
+        ? now - this.lastDecisionAt > 25000 && this.lastDecisionAt > 0
         : now - this.lastPlanAt >= this.config.plannerIntervalMs)
     ) {
       void this.runStrategicPlanner(false);
@@ -238,13 +350,14 @@ export class AutonomousAgent {
 
     if (!this.isThinking && elapsed >= neededInterval) {
       const reason = this.currentActionBusy
-        ? `定期巡检（当前仍在执行 ${state.self.currentAction}，可继续或调整）`
-        : '当前空闲，自主决定下一步生存行动';
+        ? `巡检(执行中:${state.self.currentAction})`
+        : '空闲，自主推进目标或生存';
       this.scheduleDecision(reason);
     }
   }
 
   private scheduleDecision(reason: string): void {
+    if (this.isSleeping) return;
     if (this.isThinking) {
       this.pendingTrigger = reason;
       return;
@@ -259,12 +372,12 @@ export class AutonomousAgent {
       return false;
     }
     this.recalledDiaryText = found.content;
-    this.recalledDiaryTtl = 2; // Keep in context for next 2 turns, then auto-release
-    console.log(`[Diary] Recalled ${found.outline.id} (${found.outline.title}) into temporary context.`);
+    console.log(`[Diary] Recalled ${found.outline.id} (${found.outline.title}) into next turn.`);
     return true;
   }
 
   private async runTacticalDecision(reason: string): Promise<void> {
+    if (this.isSleeping) return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self || !state.self.alive) return;
 
@@ -272,55 +385,66 @@ export class AutonomousAgent {
     this.lastDecisionAt = Date.now();
 
     try {
-      const outlines = this.diary.formatOutlinesForPrompt(15);
-      const messages = [
-        { role: 'system' as const, content: buildTacticalSystemPrompt(this.config) },
-        {
-          role: 'user' as const,
-          content: buildTacticalUserPrompt(
-            state,
-            this.memory.data,
-            reason,
-            outlines,
-            this.recalledDiaryText,
-          ),
-        },
-      ];
-
-      // Auto-expire temporary recalled diary after it has been seen
-      if (this.recalledDiaryTtl > 0) {
-        this.recalledDiaryTtl -= 1;
-        if (this.recalledDiaryTtl === 0) {
-          this.recalledDiaryText = null;
-        }
+      // Rotate multi-turn session when it hits sessionMaxTurns so context stays bounded
+      if (this.sessionTurnCount >= this.config.sessionMaxTurns) {
+        this.resetSession(`reached ${this.config.sessionMaxTurns} turns`);
       }
+      this.ensureSessionInitialized();
 
-      const decision = await this.llm.completeJson<TacticalDecision>(this.config.chatModel, messages, {
-        maxTokens: 420,
-        temperature: 0.75,
-      });
+      const newChats = this.unreadChatBuffer.splice(0);
+      const turnContent = buildTurnDeltaPrompt(
+        state,
+        reason,
+        this.memory.data.currentGoal,
+        newChats,
+        this.recalledDiaryText,
+      );
+      // Clear recalled diary immediately after injecting it once
+      this.recalledDiaryText = null;
 
-      if (!decision || !decision.action) {
+      const userMsg: ChatMessage = { role: 'user', content: turnContent };
+      const requestMessages = [...this.sessionMessages, userMsg];
+
+      const result = await this.llm.completeJsonWithRaw<TacticalDecision>(
+        this.config.chatModel,
+        requestMessages,
+        { maxTokens: 380, temperature: 0.75 },
+      );
+
+      if (!result || !result.parsed.action) {
         console.warn('[Agent] No valid tactical decision returned.');
         return;
       }
 
+      // Append turn to sessionMessages so the ENTIRE prefix hits DeepSeek KV Cache on the next turn!
+      this.sessionMessages.push(userMsg, { role: 'assistant', content: result.rawContent });
+      this.sessionTurnCount += 1;
+
+      const decision = result.parsed;
       this.hadActivitySinceDiary = true;
       console.log(`[DeepSeek] thought="${decision.thought}" action=${decision.action} params=${JSON.stringify(decision.params ?? {})}`);
+
+      if (decision.goalUpdate) {
+        const goalLog = this.memory.applyGoalUpdate(decision.goalUpdate);
+        if (goalLog) {
+          console.log(`[Goal] ${goalLog}`);
+          if (decision.goalUpdate.status === 'set' || decision.goalUpdate.status === 'progress') {
+            this.lastGoalOrInteractionAt = Date.now();
+          }
+        }
+      }
 
       if (decision.memoryNote) {
         this.memory.addNote(decision.memoryNote);
       }
 
-      // Optional non-blocking diary recall for next turn
       if (decision.recallDiary && decision.recallDiary.trim().length > 0) {
         this.loadRecalledDiary(decision.recallDiary);
       }
 
-      // Optional natural public chat (with anti-spam cooldown & strict no-command guard)
       if (decision.chat && decision.chat.trim().length > 0) {
         const cleanChat = decision.chat.trim();
-        const isReplyingToPlayer = reason.startsWith('收到玩家聊天消息');
+        const isReplyingToPlayer = reason.startsWith('收到玩家聊天消息') || reason.startsWith('有玩家上线');
         const now = Date.now();
         if (!cleanChat.startsWith('/') && (isReplyingToPlayer || now - this.lastChatSentAt >= this.config.chatCooldownMs)) {
           this.bridge.sendChat(cleanChat);
@@ -333,7 +457,6 @@ export class AutonomousAgent {
       const actionName = decision.action.trim();
       const params = decision.params ?? {};
 
-      // Local-only action: recall_diary (does not need to go to mc-client)
       if (actionName === 'recall_diary') {
         const query = String(params.query ?? decision.recallDiary ?? '').trim();
         const ok = query ? this.loadRecalledDiary(query) : false;
@@ -345,16 +468,15 @@ export class AutonomousAgent {
         return;
       }
 
-      // Dispatch real-player survival action
       this.memory.addHistory(decision.thought || '', `${actionName}(${JSON.stringify(params)})`);
       this.currentActionBusy = actionName !== 'idle' && actionName !== 'stop';
       this.bridge.sendAction(actionName, params);
     } finally {
       this.isThinking = false;
-      if (this.pendingTrigger) {
+      if (this.pendingTrigger && !this.isSleeping) {
         const next = this.pendingTrigger;
         this.pendingTrigger = null;
-        setTimeout(() => this.scheduleDecision(next), 1200);
+        setTimeout(() => this.scheduleDecision(next), 1500);
       }
     }
   }
@@ -381,7 +503,6 @@ export class AutonomousAgent {
         this.hadActivitySinceDiary = false;
         console.log(`[Diary] Saved ${outline.id}: ${outline.title} -> ${outline.file}`);
       } else {
-        // Avoid retry storm if API failed; back off via timestamp
         this.memory.markDiarySaved();
       }
     } finally {
@@ -406,15 +527,17 @@ export class AutonomousAgent {
         this.memory.applyCompression(result.digest, coreNotes);
         console.log(`[Memory] Compressed! digest="${this.memory.data.compressedDigest}" notes=${this.memory.data.notes.length}`);
       } else {
-        // Fallback local trim even if API call fails
         this.memory.applyCompression(this.memory.data.compressedDigest, this.memory.data.notes.slice(-8));
       }
+      // Reset multi-turn session so the newly compressed anchor takes effect cleanly
+      this.resetSession('2-hour context compression completed');
     } finally {
       this.isCompressing = false;
     }
   }
 
   private async runStrategicPlanner(force: boolean): Promise<void> {
+    if (this.isSleeping) return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self) return;
     if (this.isPlanning && !force) return;

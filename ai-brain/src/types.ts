@@ -112,6 +112,21 @@ export type BridgeMessage =
   | GameEvent
   | { type: 'hello' | 'pong' | 'error'; [key: string]: unknown };
 
+export interface ActiveGoal {
+  title: string;
+  source: 'player' | 'self';
+  progress: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GoalUpdate {
+  status: 'set' | 'progress' | 'done';
+  title?: string;
+  source?: 'player' | 'self';
+  progress?: string;
+}
+
 export interface TacticalDecision {
   thought: string;
   chat?: string;
@@ -119,6 +134,7 @@ export interface TacticalDecision {
   params?: Record<string, unknown>;
   memoryNote?: string;
   recallDiary?: string;
+  goalUpdate?: GoalUpdate;
 }
 
 export interface StrategicPlan {
