@@ -11,6 +11,8 @@ services:
       - DSMC_SERVER_PORT=${MC_SERVER_PORT:-25565}
       - DSMC_WS_PORT=25580
       - MODS_MANIFEST_URL=${MODS_MANIFEST_URL:-https://mods.hysquib.cn/mods/manifest.json}
+      - MODS_CHECK_COOLDOWN=${MODS_CHECK_COOLDOWN:-20}
+      - MODS_RESTART_MODE=${MODS_RESTART_MODE:-subprocess}
       - USE_CHINA_MIRROR=${USE_CHINA_MIRROR:-true}
       - MC_JAVA_XMS=${MC_JAVA_XMS:-384M}
       - MC_JAVA_XMX=${MC_JAVA_XMX:-1024M}

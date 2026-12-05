@@ -29,9 +29,10 @@ RUN sed -i 's|http://archive.ubuntu.com|https://mirrors.aliyun.com|g; s|http://s
 WORKDIR /opt/dsmc
 COPY mc-client/prebuilt/dsmc-bridge.jar /opt/dsmc/dsmc-bridge.jar
 COPY mc-client/sync_mods.py /opt/dsmc/sync_mods.py
+COPY mc-client/auto_align_mods.py /opt/dsmc/auto_align_mods.py
 COPY mc-client/launch_mc.py /opt/dsmc/launch_mc.py
 COPY mc-client/entrypoint.sh /opt/dsmc/entrypoint.sh
-RUN chmod +x /opt/dsmc/entrypoint.sh /opt/dsmc/sync_mods.py /opt/dsmc/launch_mc.py
+RUN chmod +x /opt/dsmc/entrypoint.sh /opt/dsmc/sync_mods.py /opt/dsmc/auto_align_mods.py /opt/dsmc/launch_mc.py
 
 EXPOSE 25580
 VOLUME ["/data/mc"]

@@ -7,8 +7,8 @@
 - **100% 真实玩家，非假人、无 OP 接口**：
   - 在容器内以 `Xvfb` + 软件渲染运行真实的 Minecraft 1.21.1 Fabric 客户端，**无需在你的 MC 服务器端安装任何额外 Mod**。
   - 纯客户端桥接 Mod（`dsmc-bridge`）只执行普通玩家级操作（真实移动跳跃、真实挖掘耗时、真实攻击冷却、吃食物、2x2/3x3 真实合成、右键交互、公屏聊天），**代码层严禁发送任何 `/` 开头的服务器指令**。
-- **自动同步 `mods.hysquib.cn` 全部模组**：
-  - 每次启动 `mc-client` 自动拉取 `https://mods.hysquib.cn/mods/manifest.json`，按 SHA-256 校验并同步所有 Mod（完美兼容 Wizards、Spell Engine、Runes、Flowerstone、MuchMoreDungeons 等内容模组）。
+- **自动同步 + 断线重连自动对齐 `mods.hysquib.cn` 全部模组**：
+  - 由 `mc-client/auto_align_mods.py` 托管启动与重连监听：启动时自动校验 SHA-256 与 `fabric.mod.json` ID 同步全部 Mod；运行期间一旦发生断线/重连或 Mod 不匹配被踢，会自动对比远端 `manifest.json`——已对齐则直接快速重连，未对齐则先安全预下载校验、再自动重启客户端加载新 Mod 并重新进服（全程保护 `dsmc-bridge.jar`）。
 - **真正自主生存（无需玩家聊天触发）**：
   - **本能反射层（0 Token）**：残血遇怪自动逃跑、饥饿自动干饭。
   - **战术决策层（`deepseek-chat`）**：持续自主循环，决定砍树、挖矿、合成、打怪、建家、探索并自然参与聊天。
