@@ -1,0 +1,61 @@
+services:
+  mc-client:
+    build:
+      context: .
+      dockerfile: mc-client/Dockerfile
+    container_name: dsmc-client
+    restart: unless-stopped
+    environment:
+      - BOT_USERNAME=${BOT_USERNAME:-deepseek}
+      - DSMC_SERVER_HOST=${MC_SERVER_HOST:-host.docker.internal}
+      - DSMC_SERVER_PORT=${MC_SERVER_PORT:-25565}
+      - DSMC_WS_PORT=25580
+      - MODS_MANIFEST_URL=${MODS_MANIFEST_URL:-https://mods.hysquib.cn/mods/manifest.json}
+      - USE_CHINA_MIRROR=${USE_CHINA_MIRROR:-true}
+      - MC_JAVA_XMS=${MC_JAVA_XMS:-384M}
+      - MC_JAVA_XMX=${MC_JAVA_XMX:-1024M}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - mc-data:/data/mc
+    mem_limit: 1536m
+    memswap_limit: 3072m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  ai-brain:
+    build:
+      context: ./ai-brain
+      dockerfile: Dockerfile
+    container_name: dsmc-brain
+    restart: unless-stopped
+    depends_on:
+      - mc-client
+    environment:
+      - BRIDGE_WS_URL=ws://mc-client:25580
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - DEEPSEEK_CHAT_MODEL=${DEEPSEEK_CHAT_MODEL:-deepseek-chat}
+      - DEEPSEEK_REASONER_MODEL=${DEEPSEEK_REASONER_MODEL:-deepseek-reasoner}
+      - BOT_USERNAME=${BOT_USERNAME:-deepseek}
+      - BOT_PERSONA=${BOT_PERSONA:-}
+      - DECISION_INTERVAL_MS=${DECISION_INTERVAL_MS:-4500}
+      - BUSY_CHECK_INTERVAL_MS=${BUSY_CHECK_INTERVAL_MS:-18000}
+      - PLANNER_INTERVAL_MS=${PLANNER_INTERVAL_MS:-600000}
+      - CHAT_COOLDOWN_MS=${CHAT_COOLDOWN_MS:-12000}
+      - MEMORY_PATH=/data/memory/memory.json
+    volumes:
+      - ai-memory:/data/memory
+    mem_limit: 256m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mc-data:
+  ai-memory:

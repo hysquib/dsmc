@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "dsmc-bridge",
+  "version": "${version}",
+  "name": "DSMC AI Client Bridge",
+  "description": "Pure client-side Fabric 1.21.1 bridge enabling autonomous DeepSeek AI survival gameplay as a real player without OP commands.",
+  "authors": [
+    "hysquib"
+  ],
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "cn.hysquib.dsmc.DsmcBridgeMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

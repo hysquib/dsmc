@@ -1,0 +1,20 @@
+{
+  "name": "dsmc-ai-brain",
+  "version": "1.0.0",
+  "description": "Autonomous DeepSeek survival brain for Minecraft 1.21.1 Fabric real client",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node --max-old-space-size=192 dist/index.js",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.2"
+  }
+}
