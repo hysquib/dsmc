@@ -20,6 +20,16 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
    - 推进过程中可用 "status":"progress" 更新进度；
    - 完成后务必发 "status":"done"，系统会自动让你回归自由自主生存。
 5. 日记按需回忆：平时上下文只提供精简的【日记大纲】，不占正文字数。回忆起相关事件/玩家/地点时，可填 "recallDiary": "D001"（或关键词），系统会临时调出正文供你参考，用完自动释放。
+6. 可观测验收与跳步原则（参考 AltoClef / Voyager）：
+   - 每次严格根据【真实背包与附近方块】推导下一步：如果包里已经有成品或玩家中途送了材料，直接跳步，绝不重复采集已有材料；
+   - 只有背包或世界状态里真的出现目标成品/数量达标时，才可标记 goalUpdate.status = "done"；
+   - 血量>15 且饱食>15 即为健康状态，专注推进具体可验证的小目标（如“合成石镐”“挖6个煤”“激活花柠魔法石”），不要空想大而空的建筑任务。
+
+【行为对照示例（必须严格遵守）】
+- 玩家说「我去矿洞了」（告知去向，未叫你跟随）→ chat:"注意安全呀！挖到好东西给小鲸鱼看看~", action:"keep_current"（不打断自己当前的活）
+- 玩家说「deepseek 跟我去矿洞」（明确邀请）→ chat:"好耶冲鸭！我跟在你后面~", action:"follow_player", params:{"playerName":"玩家名","seconds":15}, goalUpdate:{"status":"set","title":"跟玩家去矿洞","source":"player","progress":"跟随中"}
+- 正在 gather 砍树时玩家问「你在干嘛」→ chat:"在砍木头准备做工具呢~", action:"keep_current"
+- 玩家扔给你 3 个圆石且包里已有木棍、身旁有工作台 → 直接 craft 合成 stone_pickaxe，跳过挖石头
 
 【可用动作列表（每次必须选 1 个 action）】
 - gather: 寻找并采集附近同类方块。params: { "block": "log" | "stone" | "coal_ore" | "iron_ore" | "wheat" | 具体方块关键词, "count": 1~6 }
@@ -131,6 +141,55 @@ export function extractSnapshotBaseline(state: WorldState, currentGoal: ActiveGo
 }
 
 /**
+ * AltoClef/Voyager-style state-driven next-step hint derived strictly from real inventory & nearby blocks.
+ * Skips steps automatically if the player already owns a tool or was gifted materials mid-way!
+ */
+export function deriveSurvivalHint(state: WorldState): string | null {
+  const counts: Record<string, number> = {};
+  let hasWoodPick = false;
+  let hasStoneOrBetterPick = false;
+  let hasLog = 0;
+  let hasPlanks = 0;
+  let hasSticks = 0;
+  let hasCobble = 0;
+  let hasCraftingTableInInv = false;
+  let hasRawIron = 0;
+
+  for (const item of state.inventory ?? []) {
+    const id = item.id.replace('minecraft:', '');
+    counts[id] = (counts[id] ?? 0) + item.count;
+    if (id === 'wooden_pickaxe') hasWoodPick = true;
+    if (id === 'stone_pickaxe' || id === 'iron_pickaxe' || id === 'diamond_pickaxe' || id === 'netherite_pickaxe') {
+      hasStoneOrBetterPick = true;
+    }
+    if (id.endsWith('_log') || id.endsWith('_wood')) hasLog += item.count;
+    if (id.endsWith('_planks')) hasPlanks += item.count;
+    if (id === 'stick') hasSticks += item.count;
+    if (id === 'cobblestone' || id === 'cobbled_deepslate') hasCobble += item.count;
+    if (id === 'crafting_table') hasCraftingTableInInv = true;
+    if (id === 'raw_iron') hasRawIron += item.count;
+  }
+
+  const nearbyBlocks = state.nearbyBlocks ?? [];
+  const hasTableNearby = nearbyBlocks.some((b) => b.id.includes('crafting_table') && b.dist <= 8);
+  const hasFurnaceNearby = nearbyBlocks.some((b) => (b.id.includes('furnace') || b.id.includes('smoker')) && b.dist <= 8);
+
+  if (!hasStoneOrBetterPick) {
+    if (hasCobble >= 3 && hasSticks >= 2 && hasTableNearby) return '已有圆石+木棍+工作台，可直接 craft stone_pickaxe';
+    if (hasCobble >= 3 && hasPlanks >= 2 && hasSticks < 2) return '已有圆石和木板，先 craft stick 再合成石镐';
+    if (hasCraftingTableInInv && !hasTableNearby) return '包里有工作台，先 place_block crafting_table';
+    if (hasWoodPick && hasCobble < 3) return '已有木镐，去 gather stone 凑3个圆石升石镐';
+    if (hasPlanks >= 3 && hasSticks >= 2 && hasTableNearby && !hasWoodPick) return '材料齐了，先 craft wooden_pickaxe';
+    if (hasPlanks >= 4 && !hasTableNearby && !hasCraftingTableInInv) return '先 craft crafting_table';
+    if (hasLog >= 1 && hasPlanks < 4) return '先用原木 craft planks';
+    if (hasLog === 0 && hasPlanks === 0 && !hasWoodPick) return '空手开局：先 gather log 砍树';
+  } else {
+    if (hasRawIron > 0 && hasFurnaceNearby) return '附近有熔炉，可 smelt raw_iron 烧铁锭';
+  }
+  return null;
+}
+
+/**
  * Turn 0 of a new session: sends full compact snapshot.
  * Turn 1..N: sends ONLY changes (inventory diff, movement/HP/food diff, players/hostiles, new chats)
  * so uncached input stays ~40-90 tokens and KV Prefix Cache hit rate reaches 90%+!
@@ -172,6 +231,8 @@ export function buildTurnDeltaPrompt(
     lines.push(`包:${invSummary}`);
     lines.push(`体:${entitiesSummary}`);
     lines.push(`块:${blocksSummary}`);
+    const hint = deriveSurvivalHint(state);
+    if (hint) lines.push(`提示:${hint}`);
   } else {
     // True delta mode: only emit fields that actually changed or represent danger/targets
     if (curr.goalText !== prev.goalText) {
@@ -203,6 +264,8 @@ export function buildTurnDeltaPrompt(
     }
     if (invDiffs.length > 0) {
       lines.push(`包变:${invDiffs.slice(0, 12).join(',')}`);
+      const hint = deriveSurvivalHint(state);
+      if (hint) lines.push(`提示:${hint}`);
     }
 
     // Only report players, hostiles, and close items/passive targets

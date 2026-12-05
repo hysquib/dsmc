@@ -206,6 +206,30 @@ async function runReplayTest(): Promise<void> {
   console.log('✅ OFFLINE EVENT REPLAY TEST PASSED (escape protected, actionId attributed, goal resumed)!');
 }
 
+import { deriveSurvivalHint } from './prompts.js';
+
+function testSurvivalHintStates(): void {
+  // 1. Empty-handed start
+  const empty = makeWorldState();
+  empty.inventory = [];
+  assert.ok(deriveSurvivalHint(empty)?.includes('gather log'), 'Empty-handed should suggest gather log');
+
+  // 2. Gifted cobblestone + sticks + nearby crafting_table -> skip straight to stone_pickaxe!
+  const gifted = makeWorldState();
+  gifted.inventory = [
+    { section: 'main', slot: 0, id: 'minecraft:cobblestone', name: 'Cobblestone', count: 3 },
+    { section: 'main', slot: 1, id: 'minecraft:stick', name: 'Stick', count: 2 },
+  ];
+  gifted.nearbyBlocks = [{ id: 'minecraft:crafting_table', count: 1, x: 11, y: 64, z: 20, dist: 1 }];
+  assert.ok(deriveSurvivalHint(gifted)?.includes('stone_pickaxe'), 'Gifted materials should skip straight to stone_pickaxe');
+
+  // 3. Already owns stone_pickaxe -> skip early-game wood/stone ladder completely!
+  const owned = makeWorldState();
+  owned.inventory = [{ section: 'main', slot: 0, id: 'minecraft:stone_pickaxe', name: 'Stone Pickaxe', count: 1 }];
+  assert.equal(deriveSurvivalHint(owned), null, 'Already owning stone_pickaxe should skip early-game hints');
+}
+
+testSurvivalHintStates();
 runReplayTest().catch((err) => {
   console.error('❌ REPLAY TEST FAILED:', err);
   process.exit(1);
