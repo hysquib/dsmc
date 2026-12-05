@@ -62,6 +62,7 @@ public class ActionExecutor {
     private int pickupWaitTicks = 0;
     private int initialFoodLevel = 20;
     private int craftStage = 0;
+    private int craftWaitTicks = 0;
     private RecipeEntry<CraftingRecipe> pendingRecipe = null;
     private int craftRemaining = 0;
 
@@ -277,13 +278,14 @@ public class ActionExecutor {
             case "craft" -> {
                 String outId = getStr(p, "item", "");
                 this.craftRemaining = Math.max(1, Math.min(16, getInt(p, "count", 1)));
-                this.pendingRecipe = findCraftingRecipe(world, outId);
+                this.pendingRecipe = findCraftingRecipe(world, player, outId);
                 if (this.pendingRecipe == null) {
                     finish("failed", "No crafting recipe found for: " + outId);
                     return;
                 }
                 this.craftStage = 0;
-                this.maxTicks = 220;
+                this.craftWaitTicks = 0;
+                this.maxTicks = 280;
                 this.actionDesc = "craft(" + outId + " x" + craftRemaining + ")";
             }
             default -> finish("failed", "Unknown action: " + act);
@@ -586,6 +588,7 @@ public class ActionExecutor {
                                 new BlockHitResult(center, Direction.UP, tablePos, false));
                     }
                     craftStage = 1;
+                    craftWaitTicks = 0;
                     return;
                 }
             }
@@ -594,61 +597,100 @@ public class ActionExecutor {
         }
 
         if (craftStage == 1) {
-            // Wait for crafting table screen to open
+            craftWaitTicks++;
             if (player.currentScreenHandler instanceof CraftingScreenHandler) {
                 craftStage = 2;
+                craftWaitTicks = 0;
+            } else if (craftWaitTicks > 30) {
+                finish("failed", "Crafting table screen did not open");
             }
             return;
         }
 
-        // Stage 2: place ingredients into grid via real slot clicks and take output
         ScreenHandler handler = player.currentScreenHandler;
         int gridWidth = (handler instanceof CraftingScreenHandler) ? 3 : 2;
+        int gridSize = gridWidth * gridWidth;
         int invStartSlot = (handler instanceof CraftingScreenHandler) ? 10 : 9;
+        int invEndSlot = (handler instanceof CraftingScreenHandler) ? 46 : 45; // exclude offhand slot 45 in PlayerScreenHandler
 
         if (needsTable && !(handler instanceof CraftingScreenHandler)) {
-            finish("failed", "Crafting table screen did not open");
+            finish("failed", "Crafting table screen closed unexpectedly");
             return;
         }
 
-        List<Ingredient> ingredients = recipe.getIngredients();
-        int recipeWidth = (recipe instanceof ShapedRecipe shaped) ? shaped.getWidth() : gridWidth;
+        // Stage 2: clear leftover grid items, place ingredients, then wait for server output slot sync
+        if (craftStage == 2) {
+            clearCraftingGrid(client, player, handler, gridSize);
 
-        // Place one set of ingredients into grid slots (1..gridWidth*gridWidth)
-        for (int idx = 0; idx < ingredients.size(); idx++) {
-            Ingredient ing = ingredients.get(idx);
-            if (ing.isEmpty()) continue;
+            List<Ingredient> ingredients = recipe.getIngredients();
+            int recipeWidth = (recipe instanceof ShapedRecipe shaped) ? shaped.getWidth() : gridWidth;
 
-            int row = idx / recipeWidth;
-            int col = idx % recipeWidth;
-            int gridSlot = 1 + row * gridWidth + col;
+            for (int idx = 0; idx < ingredients.size(); idx++) {
+                Ingredient ing = ingredients.get(idx);
+                if (ing.isEmpty()) continue;
 
-            int sourceHandlerSlot = findMatchingSlotInHandler(handler, invStartSlot, ing);
-            if (sourceHandlerSlot < 0) {
-                closeCraftingScreen(client, player);
-                finish("failed", "Missing required crafting ingredients");
+                int row = idx / recipeWidth;
+                int col = idx % recipeWidth;
+                int gridSlot = 1 + row * gridWidth + col;
+
+                int sourceHandlerSlot = findMatchingSlotInHandler(handler, invStartSlot, invEndSlot, ing);
+                if (sourceHandlerSlot < 0) {
+                    clearCraftingGrid(client, player, handler, gridSize);
+                    closeCraftingScreen(client, player);
+                    finish("failed", "Missing required crafting ingredients");
+                    return;
+                }
+
+                if (client.interactionManager != null) {
+                    // Pick up stack, right-click 1 item into grid slot, put remainder back
+                    client.interactionManager.clickSlot(handler.syncId, sourceHandlerSlot, 0, SlotActionType.PICKUP, player);
+                    client.interactionManager.clickSlot(handler.syncId, gridSlot, 1, SlotActionType.PICKUP, player);
+                    if (!handler.getCursorStack().isEmpty()) {
+                        client.interactionManager.clickSlot(handler.syncId, sourceHandlerSlot, 0, SlotActionType.PICKUP, player);
+                    }
+                }
+            }
+
+            craftStage = 3;
+            craftWaitTicks = 0;
+            return;
+        }
+
+        // Stage 3: wait for multiplayer server to populate output slot 0, then QUICK_MOVE it to inventory
+        if (craftStage == 3) {
+            craftWaitTicks++;
+            ItemStack resultStack = handler.getSlot(0).getStack();
+            if (resultStack.isEmpty()) {
+                if (craftWaitTicks >= 15) {
+                    clearCraftingGrid(client, player, handler, gridSize);
+                    closeCraftingScreen(client, player);
+                    finish("failed", "Server did not produce crafting output for " + getStr(params, "item", ""));
+                }
                 return;
             }
 
             if (client.interactionManager != null) {
-                // Pick up stack, right-click 1 item into grid slot, put remainder back
-                client.interactionManager.clickSlot(handler.syncId, sourceHandlerSlot, 0, SlotActionType.PICKUP, player);
-                client.interactionManager.clickSlot(handler.syncId, gridSlot, 1, SlotActionType.PICKUP, player);
-                if (!handler.getCursorStack().isEmpty()) {
-                    client.interactionManager.clickSlot(handler.syncId, sourceHandlerSlot, 0, SlotActionType.PICKUP, player);
-                }
+                client.interactionManager.clickSlot(handler.syncId, 0, 0, SlotActionType.QUICK_MOVE, player);
+            }
+
+            craftRemaining--;
+            if (craftRemaining <= 0) {
+                clearCraftingGrid(client, player, handler, gridSize);
+                closeCraftingScreen(client, player);
+                finish("completed", "Crafted " + getStr(params, "item", ""));
+            } else {
+                craftStage = 2;
+                craftWaitTicks = 0;
             }
         }
+    }
 
-        // Shift-click output slot 0 to move crafted item into inventory
-        if (client.interactionManager != null) {
-            client.interactionManager.clickSlot(handler.syncId, 0, 0, SlotActionType.QUICK_MOVE, player);
-        }
-
-        craftRemaining--;
-        if (craftRemaining <= 0) {
-            closeCraftingScreen(client, player);
-            finish("completed", "Crafted " + getStr(params, "item", ""));
+    private void clearCraftingGrid(MinecraftClient client, ClientPlayerEntity player, ScreenHandler handler, int gridSize) {
+        if (client.interactionManager == null) return;
+        for (int s = 1; s <= gridSize; s++) {
+            if (!handler.getSlot(s).getStack().isEmpty()) {
+                client.interactionManager.clickSlot(handler.syncId, s, 0, SlotActionType.QUICK_MOVE, player);
+            }
         }
     }
 
@@ -659,8 +701,9 @@ public class ActionExecutor {
         }
     }
 
-    private int findMatchingSlotInHandler(ScreenHandler handler, int startIdx, Ingredient ing) {
-        for (int i = startIdx; i < handler.slots.size(); i++) {
+    private int findMatchingSlotInHandler(ScreenHandler handler, int startIdx, int endIdx, Ingredient ing) {
+        int limit = Math.min(endIdx, handler.slots.size());
+        for (int i = startIdx; i < limit; i++) {
             ItemStack stack = handler.slots.get(i).getStack();
             if (!stack.isEmpty() && ing.test(stack)) {
                 return i;
@@ -669,22 +712,54 @@ public class ActionExecutor {
         return -1;
     }
 
-    private RecipeEntry<CraftingRecipe> findCraftingRecipe(ClientWorld world, String outKeyword) {
+    private boolean playerHasIngredients(ClientPlayerEntity player, CraftingRecipe recipe) {
+        // Count available stacks in a shallow copy array
+        int[] counts = new int[36];
+        for (int i = 0; i < 36; i++) {
+            counts[i] = player.getInventory().main.get(i).getCount();
+        }
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (ing.isEmpty()) continue;
+            boolean matched = false;
+            for (int i = 0; i < 36; i++) {
+                if (counts[i] > 0 && ing.test(player.getInventory().main.get(i))) {
+                    counts[i]--;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    private RecipeEntry<CraftingRecipe> findCraftingRecipe(ClientWorld world, ClientPlayerEntity player, String outKeyword) {
         String kw = outKeyword.toLowerCase();
         List<RecipeEntry<CraftingRecipe>> all = world.getRecipeManager().listAllOfType(RecipeType.CRAFTING);
-        RecipeEntry<CraftingRecipe> partial = null;
+        RecipeEntry<CraftingRecipe> exactFallback = null;
+        RecipeEntry<CraftingRecipe> partialCraftable = null;
+        RecipeEntry<CraftingRecipe> partialFallback = null;
+
+        // If AI says "oak_planks" while holding spruce/birch log, also allow generic "_planks" match
+        boolean wantsPlanks = kw.endsWith("_planks") || kw.equals("planks");
+
         for (RecipeEntry<CraftingRecipe> entry : all) {
             ItemStack out = entry.value().getResult(world.getRegistryManager());
             if (out.isEmpty()) continue;
             String id = Registries.ITEM.getId(out.getItem()).toString().toLowerCase();
+            boolean craftable = playerHasIngredients(player, entry.value());
+
             if (id.equals(kw) || id.equals("minecraft:" + kw)) {
-                return entry;
-            }
-            if (partial == null && id.contains(kw)) {
-                partial = entry;
+                if (craftable) return entry;
+                if (exactFallback == null) exactFallback = entry;
+            } else if (id.contains(kw) || (wantsPlanks && id.endsWith("_planks"))) {
+                if (craftable && partialCraftable == null) partialCraftable = entry;
+                if (partialFallback == null) partialFallback = entry;
             }
         }
-        return partial;
+        if (partialCraftable != null) return partialCraftable;
+        if (exactFallback != null) return exactFallback;
+        return partialFallback;
     }
 
     private void handleChat(ClientPlayerEntity player, String id, String rawMsg) {

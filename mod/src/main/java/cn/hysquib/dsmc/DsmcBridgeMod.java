@@ -76,10 +76,21 @@ public class DsmcBridgeMod implements ClientModInitializer {
             emitChatEvent("game_message", "", text);
         });
 
+        ClientTickEvents.START_CLIENT_TICK.register(this::onClientStartTick);
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
 
         LOGGER.info("[DSMC] Client bridge initialized (wsPort={}, autoReconnectHost={}:{})",
                 wsPort, serverHost, serverPort);
+    }
+
+    private void onClientStartTick(MinecraftClient client) {
+        if (client.player == null || client.world == null || !client.player.isAlive()) return;
+        // Close accidental pause menu on headless Xvfb so KeyboardInput is never blocked
+        if (client.currentScreen instanceof net.minecraft.client.gui.screen.GameMenuScreen) {
+            client.setScreen(null);
+        }
+        executor.tick(client);
+        PathHelper.maintainBuoyancy(client);
     }
 
     private void onWsMessage(WebSocket conn, JsonObject msg) {
@@ -157,9 +168,6 @@ public class DsmcBridgeMod implements ClientModInitializer {
             wsServer.broadcastJson(ev);
         }
         lastHealth = hp;
-
-        // Tick ongoing survival action
-        executor.tick(client);
 
         // Broadcast periodic state snapshot every 2 seconds (40 ticks)
         if (tickCounter % 40 == 0 && !wsServer.getConnections().isEmpty()) {
