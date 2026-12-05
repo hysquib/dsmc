@@ -87,6 +87,14 @@ public class WorldPerception {
         BlockPos feetPos = player.getBlockPos();
         self.addProperty("biome", world.getBiome(feetPos).getKey().map(k -> k.getValue().toString()).orElse("unknown"));
 
+        double spawnDist = -1.0;
+        if ("minecraft:overworld".equals(world.getRegistryKey().getValue().toString())) {
+            BlockPos sp = world.getSpawnPos();
+            spawnDist = Math.hypot(player.getX() - (sp.getX() + 0.5), player.getZ() - (sp.getZ() + 0.5));
+        }
+        self.addProperty("spawnDist", round1(spawnDist));
+        self.addProperty("spawnProtected", ActionExecutor.recentlyHitProtection() && (spawnDist < 0 || spawnDist <= 36.0));
+
         long timeOfDay = world.getTimeOfDay() % 24000L;
         self.addProperty("timeOfDay", timeOfDay);
         self.addProperty("isDay", timeOfDay < 12500L || timeOfDay > 23500L);
@@ -197,6 +205,7 @@ public class WorldPerception {
             for (int dz = -BLOCK_SCAN_RADIUS_XZ; dz <= BLOCK_SCAN_RADIUS_XZ; dz++) {
                 for (int dy = -BLOCK_SCAN_DOWN; dy <= BLOCK_SCAN_UP; dy++) {
                     BlockPos pos = center.add(dx, dy, dz);
+                    if (ActionExecutor.isProtectedBlock(pos)) continue;
                     BlockState state = world.getBlockState(pos);
                     if (state.isAir()) continue;
                     Block block = state.getBlock();

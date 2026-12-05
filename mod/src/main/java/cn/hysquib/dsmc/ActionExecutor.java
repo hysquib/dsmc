@@ -1,9 +1,11 @@
 package cn.hysquib.dsmc;
 
 import com.google.gson.JsonObject;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.SleepingChatScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
@@ -39,12 +41,46 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 public class ActionExecutor {
+    private static final Map<BlockPos, Long> PROTECTED_BLOCKS = new ConcurrentHashMap<>();
+    private static final long PROTECTED_TTL_MS = 600_000L;
+    private static volatile long lastProtectedHitAt = 0L;
+
+    public static boolean isProtectedBlock(BlockPos pos) {
+        Long ts = PROTECTED_BLOCKS.get(pos);
+        if (ts == null) return false;
+        if (System.currentTimeMillis() - ts > PROTECTED_TTL_MS) {
+            PROTECTED_BLOCKS.remove(pos);
+            return false;
+        }
+        return true;
+    }
+
+    public static void markProtectedBlock(BlockPos pos) {
+        long now = System.currentTimeMillis();
+        if (PROTECTED_BLOCKS.size() > 512) {
+            PROTECTED_BLOCKS.entrySet().removeIf(e -> now - e.getValue() > PROTECTED_TTL_MS);
+            if (PROTECTED_BLOCKS.size() > 512) {
+                PROTECTED_BLOCKS.clear();
+            }
+        }
+        PROTECTED_BLOCKS.put(pos.toImmutable(), now);
+        lastProtectedHitAt = now;
+    }
+
+    public static boolean recentlyHitProtection() {
+        return lastProtectedHitAt > 0L && (System.currentTimeMillis() - lastProtectedHitAt < 180_000L);
+    }
+
     private final Consumer<JsonObject> eventEmitter;
     private final Random random = new Random();
 
@@ -62,10 +98,18 @@ public class ActionExecutor {
     private int unstickStrafeTicks = 0;
     private boolean unstickStrafeRight = true;
 
+    // A* pathfinding state
+    private List<BlockPos> currentPath = null;
+    private int pathIndex = 0;
+    private BlockPos lastPathGoal = null;
+    private int repathTicks = 0;
+    private final Set<BlockPos> localStuckPenalties = new HashSet<>();
+
     // Action-specific state
     private double targetX, targetY, targetZ;
     private double targetRadius = 1.8;
     private BlockPos miningPos = null;
+    private Block expectedBrokenBlock = null;
     private boolean mineStarted = false;
     private float mineProgress = 0.0f;
     private Direction mineFace = Direction.UP;
@@ -89,11 +133,50 @@ public class ActionExecutor {
         return !"idle".equals(actionType);
     }
 
+    public boolean isUsingHandledScreen() {
+        return "craft".equals(actionType)
+                || "smelt".equals(actionType)
+                || "store_items".equals(actionType)
+                || "take_items".equals(actionType)
+                || ("interact_block".equals(actionType) && craftStage > 0);
+    }
+
+    public void closeBlockingScreens(MinecraftClient client) {
+        if (client == null || client.player == null || !client.player.isAlive() || isUsingHandledScreen()) {
+            return;
+        }
+        if (client.player.isSleeping() || client.currentScreen instanceof SleepingChatScreen) {
+            return;
+        }
+        if (client.player.currentScreenHandler != null
+                && client.player.currentScreenHandler != client.player.playerScreenHandler) {
+            client.player.closeHandledScreen();
+        }
+        if (client.currentScreen != null) {
+            client.setScreen(null);
+        }
+    }
+
+    private void closeContainerScreenForce(MinecraftClient client) {
+        if (client == null || client.player == null) return;
+        if (client.player.isSleeping() || client.currentScreen instanceof SleepingChatScreen) {
+            return;
+        }
+        if (client.player.currentScreenHandler != null
+                && client.player.currentScreenHandler != client.player.playerScreenHandler) {
+            client.player.closeHandledScreen();
+        }
+        if (client.currentScreen != null) {
+            client.setScreen(null);
+        }
+    }
+
     public void stop(MinecraftClient client, String reason) {
         PathHelper.releaseAllKeys(client);
         if (client != null && client.interactionManager != null) {
             client.interactionManager.cancelBlockBreaking();
         }
+        closeContainerScreenForce(client);
         if (actionId != null && !"idle".equals(actionType)) {
             emitActionResult(actionId, actionType, "cancelled", reason);
         }
@@ -110,6 +193,7 @@ public class ActionExecutor {
         unstickStrafeTicks = 0;
         lastCheckPos = null;
         miningPos = null;
+        expectedBrokenBlock = null;
         mineStarted = false;
         mineProgress = 0.0f;
         gatherRemaining = 0;
@@ -118,6 +202,11 @@ public class ActionExecutor {
         craftWaitTicks = 0;
         pendingRecipe = null;
         craftRemaining = 0;
+        currentPath = null;
+        pathIndex = 0;
+        lastPathGoal = null;
+        repathTicks = 0;
+        localStuckPenalties.clear();
     }
 
     public void startAction(MinecraftClient client, JsonObject cmd) {
@@ -155,12 +244,14 @@ public class ActionExecutor {
         if (client.interactionManager != null) {
             client.interactionManager.cancelBlockBreaking();
         }
+        closeContainerScreenForce(client);
         resetState();
 
         this.actionId = id;
         this.actionType = act;
         this.params = p;
         this.lastCheckPos = player.getPos();
+        this.unstickStrafeRight = random.nextBoolean();
 
         switch (act) {
             case "idle" -> {
@@ -186,23 +277,39 @@ public class ActionExecutor {
             case "explore" -> {
                 String dir = getStr(p, "direction", "random").toUpperCase();
                 double dist = Math.max(6, Math.min(40, getDouble(p, "distance", 18)));
-                double angle = switch (dir) {
-                    case "N" -> -Math.PI / 2;
-                    case "S" -> Math.PI / 2;
-                    case "E" -> 0;
-                    case "W" -> Math.PI;
-                    case "NE" -> -Math.PI / 4;
-                    case "NW" -> -3 * Math.PI / 4;
-                    case "SE" -> Math.PI / 4;
-                    case "SW" -> 3 * Math.PI / 4;
-                    default -> random.nextDouble() * Math.PI * 2;
-                };
+                boolean isOverworld = world.getRegistryKey().getValue().getPath().equals("overworld");
+                BlockPos sp = world.getSpawnPos();
+                double spawnDist = Math.hypot(player.getX() - (sp.getX() + 0.5), player.getZ() - (sp.getZ() + 0.5));
+                boolean goOutward = "AWAY_SPAWN".equals(dir)
+                        || ("RANDOM".equals(dir) && isOverworld && (spawnDist < 28.0 || recentlyHitProtection()));
+                double angle;
+                if (goOutward) {
+                    double dx = player.getX() - (sp.getX() + 0.5);
+                    double dz = player.getZ() - (sp.getZ() + 0.5);
+                    double baseAngle = (Math.hypot(dx, dz) < 1.0)
+                            ? (random.nextDouble() * Math.PI * 2)
+                            : Math.atan2(dz, dx);
+                    angle = baseAngle + (random.nextDouble() - 0.5) * (Math.PI / 3.0);
+                    dist = Math.max(dist, 28.0);
+                } else {
+                    angle = switch (dir) {
+                        case "N" -> -Math.PI / 2;
+                        case "S" -> Math.PI / 2;
+                        case "E" -> 0;
+                        case "W" -> Math.PI;
+                        case "NE" -> -Math.PI / 4;
+                        case "NW" -> -3 * Math.PI / 4;
+                        case "SE" -> Math.PI / 4;
+                        case "SW" -> 3 * Math.PI / 4;
+                        default -> random.nextDouble() * Math.PI * 2;
+                    };
+                }
                 this.targetX = player.getX() + Math.cos(angle) * dist;
                 this.targetY = player.getY();
                 this.targetZ = player.getZ() + Math.sin(angle) * dist;
                 this.targetRadius = 2.5;
                 this.maxTicks = (int) (dist * 12) + 80;
-                this.actionDesc = "explore(" + dir + "," + (int) dist + ")";
+                this.actionDesc = "explore(" + (goOutward ? "AWAY_SPAWN" : dir) + "," + (int) dist + ")";
             }
             case "follow_player" -> {
                 int sec = Math.max(3, Math.min(30, getInt(p, "seconds", 10)));
@@ -399,6 +506,7 @@ public class ActionExecutor {
         if (ticksElapsed > maxTicks) {
             PathHelper.releaseAllKeys(client);
             if (client.interactionManager != null) client.interactionManager.cancelBlockBreaking();
+            closeContainerScreenForce(client);
             if ("idle".equals(actionType) || "follow_player".equals(actionType) || "use_item".equals(actionType)) {
                 finish("completed", "Duration elapsed");
             } else {
@@ -415,9 +523,10 @@ public class ActionExecutor {
                 PathHelper.lookAt(player, targetX, targetY, targetZ, 20.0f);
                 if (ticksElapsed >= 10) finish("completed", "Looked at target");
             }
-            case "move_to", "explore", "flee" -> tickMove(client, player);
+            case "move_to", "explore", "flee" -> tickMove(client, player, world);
             case "follow_player" -> tickFollow(client, player, world);
             case "mine_block", "gather" -> tickMine(client, player, world);
+            case "place_block" -> tickPlaceBlock(client, player, world);
             case "attack_entity", "hunt" -> tickAttack(client, player, world);
             case "eat_food" -> tickEat(client, player);
             case "use_item" -> {
@@ -434,7 +543,7 @@ public class ActionExecutor {
         }
     }
 
-    private void tickMove(MinecraftClient client, ClientPlayerEntity player) {
+    private void tickMove(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
         double dx = targetX - player.getX();
         double dz = targetZ - player.getZ();
         double horizDist = Math.sqrt(dx * dx + dz * dz);
@@ -446,6 +555,7 @@ public class ActionExecutor {
 
         if (unstickStrafeTicks > 0) {
             unstickStrafeTicks--;
+            player.setYaw(player.getYaw() + (unstickStrafeRight ? 4.0f : -4.0f));
             client.options.forwardKey.setPressed(true);
             client.options.rightKey.setPressed(unstickStrafeRight);
             client.options.leftKey.setPressed(!unstickStrafeRight);
@@ -453,7 +563,7 @@ public class ActionExecutor {
             return;
         }
 
-        PathHelper.steerTowards(client, targetX, targetY, targetZ, true);
+        navigateTowards(client, player, world, targetX, targetY, targetZ, Math.max(1.2, targetRadius * 0.8), true);
         if (checkStuck(client, player)) {
             PathHelper.releaseMovementKeys(client);
             finish("stuck", "Got stuck while moving toward target");
@@ -477,7 +587,7 @@ public class ActionExecutor {
         }
         double dist = player.distanceTo(target);
         if (dist > targetRadius) {
-            PathHelper.steerTowards(client, target.getX(), target.getY(), target.getZ(), dist > 6.0);
+            navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), targetRadius, dist > 6.0);
         } else {
             PathHelper.releaseMovementKeys(client);
             PathHelper.lookAt(player, target.getX(), target.getEyeY(), target.getZ(), 15.0f);
@@ -487,20 +597,35 @@ public class ActionExecutor {
     private void tickMine(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
         if (pickupWaitTicks > 0) {
             pickupWaitTicks--;
+            // After 10+ ticks (500ms+), check if server reverted the block break due to spawn/claim protection
+            if (pickupWaitTicks <= 6 && miningPos != null && expectedBrokenBlock != null) {
+                BlockState after = world.getBlockState(miningPos);
+                if (!after.isAir() && after.isOf(expectedBrokenBlock)) {
+                    markProtectedBlock(miningPos);
+                    PathHelper.releaseAllKeys(client);
+                    finish("failed", "SPAWN_PROTECTED: Cannot break "
+                            + Registries.BLOCK.getId(expectedBrokenBlock).getPath()
+                            + " at " + miningPos.toShortString()
+                            + " (protected area). Explore AWAY_SPAWN 30+ blocks!");
+                    return;
+                }
+            }
             if (miningPos != null) {
                 double dist = player.getPos().distanceTo(Vec3d.ofCenter(miningPos));
                 if (dist > 1.2) {
-                    PathHelper.steerTowards(client, miningPos.getX() + 0.5, miningPos.getY(), miningPos.getZ() + 0.5, false);
+                    navigateTowards(client, player, world, miningPos.getX() + 0.5, miningPos.getY(), miningPos.getZ() + 0.5, 1.0, false);
                 } else {
                     PathHelper.releaseMovementKeys(client);
                 }
             }
             if (pickupWaitTicks == 0) {
+                expectedBrokenBlock = null;
                 if ("gather".equals(actionType) && gatherRemaining > 0) {
                     String kw = getStr(params, "block", "log");
                     miningPos = findNearestBlock(player, world, kw, 16);
                     mineStarted = false;
                     mineProgress = 0.0f;
+                    currentPath = null;
                     if (miningPos == null) {
                         PathHelper.releaseAllKeys(client);
                         finish("completed", "Gathered available blocks; no more nearby");
@@ -542,13 +667,14 @@ public class ActionExecutor {
             }
             if (unstickStrafeTicks > 0) {
                 unstickStrafeTicks--;
+                player.setYaw(player.getYaw() + (unstickStrafeRight ? 4.0f : -4.0f));
                 client.options.forwardKey.setPressed(true);
                 client.options.rightKey.setPressed(unstickStrafeRight);
                 client.options.leftKey.setPressed(!unstickStrafeRight);
                 client.options.jumpKey.setPressed(player.isOnGround() || PathHelper.isInFluidHazard(player));
                 return;
             }
-            PathHelper.steerTowards(client, center.x, center.y, center.z, true);
+            navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, true);
             if (checkStuck(client, player)) {
                 PathHelper.releaseMovementKeys(client);
                 finish("stuck", "Cannot reach block at " + miningPos.toShortString());
@@ -586,6 +712,7 @@ public class ActionExecutor {
         player.swingHand(Hand.MAIN_HAND);
 
         if (mineProgress >= 1.0f) {
+            this.expectedBrokenBlock = state.getBlock();
             player.networkHandler.sendPacket(new PlayerActionC2SPacket(
                     PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, miningPos, mineFace));
             if (client.interactionManager != null) {
@@ -635,7 +762,7 @@ public class ActionExecutor {
         PathHelper.lookAt(player, target.getX(), target.getBodyY(0.6), target.getZ(), 35.0f);
 
         if (dist > 3.1) {
-            PathHelper.steerTowards(client, target.getX(), target.getY(), target.getZ(), true);
+            navigateTowards(client, player, world, target.getX(), target.getY(), target.getZ(), 2.6, true);
         } else {
             PathHelper.releaseMovementKeys(client);
             if (player.getAttackCooldownProgress(0.5f) >= 0.9f && client.interactionManager != null) {
@@ -659,20 +786,58 @@ public class ActionExecutor {
             finish("failed", "No block pos");
             return;
         }
-        Vec3d center = Vec3d.ofCenter(miningPos);
-        if (player.getEyePos().distanceTo(center) > 4.2) {
-            PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+
+        if (craftStage == 0) {
+            Vec3d center = Vec3d.ofCenter(miningPos);
+            if (player.getEyePos().distanceTo(center) > 4.2) {
+                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                if (checkStuck(client, player)) {
+                    PathHelper.releaseMovementKeys(client);
+                    finish("stuck", "Cannot reach block at " + miningPos.toShortString());
+                }
+                return;
+            }
+            PathHelper.releaseMovementKeys(client);
+            PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
+            String blockId = Registries.BLOCK.getId(world.getBlockState(miningPos).getBlock()).toString().toLowerCase();
+            Direction face = getBestFace(player.getEyePos(), miningPos);
+            BlockHitResult hit = new BlockHitResult(center, face, miningPos, false);
+            if (client.interactionManager != null) {
+                client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hit);
+                player.swingHand(Hand.MAIN_HAND);
+            }
+            if (blockId.contains("chest") || blockId.contains("barrel") || blockId.contains("shulker_box")) {
+                craftStage = 1;
+                craftWaitTicks = 0;
+                return;
+            }
+            finish("completed", "Interacted with block at " + miningPos.toShortString());
             return;
         }
-        PathHelper.releaseMovementKeys(client);
-        PathHelper.lookAt(player, center.x, center.y, center.z, 35.0f);
-        Direction face = getBestFace(player.getEyePos(), miningPos);
-        BlockHitResult hit = new BlockHitResult(center, face, miningPos, false);
-        if (client.interactionManager != null) {
-            client.interactionManager.interactBlock(player, Hand.MAIN_HAND, hit);
-            player.swingHand(Hand.MAIN_HAND);
+
+        // Stage 1: wait for container screen & slots sync, summarize up to 8 stacks, then close screen so player isn't frozen
+        craftWaitTicks++;
+        if (player.currentScreenHandler instanceof GenericContainerScreenHandler handler && craftWaitTicks >= 5) {
+            int containerSlots = handler.getRows() * 9;
+            StringBuilder summary = new StringBuilder();
+            int shown = 0;
+            for (int s = 0; s < containerSlots && s < handler.slots.size(); s++) {
+                ItemStack st = handler.getSlot(s).getStack();
+                if (st.isEmpty()) continue;
+                if (shown > 0) summary.append(", ");
+                summary.append(Registries.ITEM.getId(st.getItem()).getPath()).append("x").append(st.getCount());
+                shown++;
+                if (shown >= 8) break;
+            }
+            player.closeHandledScreen();
+            client.setScreen(null);
+            finish("completed", "Inspected container (closed): " + (shown > 0 ? summary.toString() : "empty"));
+            return;
         }
-        finish("completed", "Interacted with block at " + miningPos.toShortString());
+        if (craftWaitTicks > 20) {
+            closeContainerScreenForce(client);
+            finish("completed", "Interacted with container at " + miningPos.toShortString());
+        }
     }
 
     private void handlePlaceBlock(MinecraftClient client, ClientPlayerEntity player, ClientWorld world, JsonObject p) {
@@ -703,11 +868,32 @@ public class ActionExecutor {
                     client.interactionManager.interactBlock(player, Hand.MAIN_HAND, new BlockHitResult(hitPos, placeFace, neighbor, false));
                     player.swingHand(Hand.MAIN_HAND);
                 }
-                finish("completed", "Placed " + itemKw + " at " + targetPos.toShortString());
+                this.miningPos = targetPos;
+                this.craftWaitTicks = 0;
+                this.maxTicks = 20;
+                this.actionDesc = "place_block(" + itemKw + ")";
                 return;
             }
         }
         finish("failed", "No solid neighbor face to place block at " + targetPos.toShortString());
+    }
+
+    private void tickPlaceBlock(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
+        if (miningPos == null) {
+            finish("failed", "No target position for place_block");
+            return;
+        }
+        craftWaitTicks++;
+        if (craftWaitTicks < 8) return;
+
+        BlockState placed = world.getBlockState(miningPos);
+        if (placed.isAir() || placed.isOf(Blocks.WATER) || placed.isOf(Blocks.LAVA)) {
+            markProtectedBlock(miningPos);
+            finish("failed", "SPAWN_PROTECTED: Cannot place block at " + miningPos.toShortString()
+                    + " (protected area). Explore AWAY_SPAWN 30+ blocks!");
+        } else {
+            finish("completed", "Placed " + getStr(params, "item", "") + " at " + miningPos.toShortString());
+        }
     }
 
     private void tickCraft(MinecraftClient client, ClientPlayerEntity player, ClientWorld world) {
@@ -728,7 +914,11 @@ public class ActionExecutor {
                     }
                     Vec3d center = Vec3d.ofCenter(tablePos);
                     if (player.getEyePos().distanceTo(center) > 4.2) {
-                        PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+                        navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                        if (checkStuck(client, player)) {
+                            PathHelper.releaseMovementKeys(client);
+                            finish("stuck", "Cannot reach crafting_table at " + tablePos.toShortString());
+                        }
                         return;
                     }
                     PathHelper.releaseMovementKeys(client);
@@ -948,7 +1138,11 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                if (checkStuck(client, player)) {
+                    PathHelper.releaseMovementKeys(client);
+                    finish("stuck", "Cannot reach furnace at " + miningPos.toShortString());
+                }
                 return;
             }
             PathHelper.releaseMovementKeys(client);
@@ -963,9 +1157,11 @@ public class ActionExecutor {
         }
         if (craftStage == 1) {
             craftWaitTicks++;
-            if (player.currentScreenHandler instanceof AbstractFurnaceScreenHandler) {
+            if (player.currentScreenHandler instanceof AbstractFurnaceScreenHandler && craftWaitTicks >= 5) {
                 craftStage = 2;
-            } else if (craftWaitTicks > 30) {
+                craftWaitTicks = 0;
+            } else if (craftWaitTicks > 35) {
+                closeContainerScreenForce(client);
                 finish("failed", "Furnace screen did not open");
             }
             return;
@@ -1027,7 +1223,11 @@ public class ActionExecutor {
         if (craftStage == 0) {
             Vec3d center = Vec3d.ofCenter(miningPos);
             if (player.getEyePos().distanceTo(center) > 4.2) {
-                PathHelper.steerTowards(client, center.x, center.y, center.z, false);
+                navigateTowards(client, player, world, center.x, center.y, center.z, 3.0, false);
+                if (checkStuck(client, player)) {
+                    PathHelper.releaseMovementKeys(client);
+                    finish("stuck", "Cannot reach container at " + miningPos.toShortString());
+                }
                 return;
             }
             PathHelper.releaseMovementKeys(client);
@@ -1042,9 +1242,11 @@ public class ActionExecutor {
         }
         if (craftStage == 1) {
             craftWaitTicks++;
-            if (player.currentScreenHandler instanceof GenericContainerScreenHandler) {
+            if (player.currentScreenHandler instanceof GenericContainerScreenHandler && craftWaitTicks >= 5) {
                 craftStage = 2;
-            } else if (craftWaitTicks > 30) {
+                craftWaitTicks = 0;
+            } else if (craftWaitTicks > 35) {
+                closeContainerScreenForce(client);
                 finish("failed", "Container screen did not open");
             }
             return;
@@ -1097,7 +1299,7 @@ public class ActionExecutor {
         }
         drops.sort(Comparator.comparingDouble(e -> e.squaredDistanceTo(player)));
         Entity item = drops.get(0);
-        PathHelper.steerTowards(client, item.getX(), item.getY(), item.getZ(), true);
+        navigateTowards(client, player, world, item.getX(), item.getY(), item.getZ(), 0.8, true);
     }
 
     private void tickJump(MinecraftClient client, ClientPlayerEntity player) {
@@ -1203,6 +1405,55 @@ public class ActionExecutor {
         }
     }
 
+    private void navigateTowards(
+            MinecraftClient client,
+            ClientPlayerEntity player,
+            ClientWorld world,
+            double tx,
+            double ty,
+            double tz,
+            double stopRadius,
+            boolean sprint
+    ) {
+        repathTicks--;
+        BlockPos goalPos = BlockPos.ofFloored(tx, ty, tz);
+
+        boolean drifted = currentPath != null && pathIndex < currentPath.size()
+                && Math.hypot(
+                        player.getX() - (currentPath.get(pathIndex).getX() + 0.5),
+                        player.getZ() - (currentPath.get(pathIndex).getZ() + 0.5)) > 3.2;
+        boolean goalMoved = lastPathGoal == null || !lastPathGoal.isWithinDistance(goalPos, 2.0);
+
+        if (currentPath == null || pathIndex >= currentPath.size()
+                || (goalMoved && repathTicks <= 0)
+                || repathTicks <= -40
+                || drifted) {
+            currentPath = PathFinder.findPath(world, player.getBlockPos(), goalPos, stopRadius, 1500, localStuckPenalties);
+            pathIndex = 0;
+            lastPathGoal = goalPos;
+            repathTicks = 20;
+        }
+
+        while (currentPath != null && pathIndex < currentPath.size()) {
+            BlockPos wp = currentPath.get(pathIndex);
+            if (Math.hypot(player.getX() - (wp.getX() + 0.5), player.getZ() - (wp.getZ() + 0.5)) < 0.55
+                    && Math.abs(player.getY() - wp.getY()) < 1.4) {
+                pathIndex++;
+            } else {
+                break;
+            }
+        }
+
+        if (currentPath != null && pathIndex < currentPath.size()) {
+            BlockPos wp = currentPath.get(pathIndex);
+            double wpY = PathFinder.getStandableFloorY(world, wp);
+            if (Double.isNaN(wpY)) wpY = wp.getY();
+            PathHelper.steerTowards(client, wp.getX() + 0.5, wpY, wp.getZ() + 0.5, sprint);
+        } else {
+            PathHelper.steerTowards(client, tx, ty, tz, sprint);
+        }
+    }
+
     private boolean checkStuck(MinecraftClient client, ClientPlayerEntity player) {
         if (ticksElapsed % 20 == 0) {
             Vec3d now = player.getPos();
@@ -1210,9 +1461,20 @@ public class ActionExecutor {
                 double moved = Math.hypot(now.x - lastCheckPos.x, now.z - lastCheckPos.z);
                 if (moved < 0.25) {
                     stuckTicks += 20;
-                    // Smooth sidestep + jump recovery instead of spinning yaw back and forth
-                    unstickStrafeTicks = 12;
-                    unstickStrafeRight = !unstickStrafeRight;
+                    // Penalize the blocked cell ahead and force immediate A* re-path around the obstacle
+                    double rad = Math.toRadians(player.getYaw());
+                    BlockPos ahead = BlockPos.ofFloored(
+                            player.getX() - Math.sin(rad) * 0.9,
+                            player.getY(),
+                            player.getZ() + Math.cos(rad) * 0.9);
+                    localStuckPenalties.add(ahead.toImmutable());
+                    currentPath = null;
+                    repathTicks = 0;
+
+                    unstickStrafeTicks = 18;
+                    if (stuckTicks == 60) {
+                        unstickStrafeRight = !unstickStrafeRight;
+                    }
                     client.options.jumpKey.setPressed(true);
                 } else {
                     stuckTicks = 0;
@@ -1220,7 +1482,7 @@ public class ActionExecutor {
             }
             lastCheckPos = now;
         }
-        return stuckTicks >= 80;
+        return stuckTicks >= 100;
     }
 
     private void selectBestToolForBlock(MinecraftClient client, ClientPlayerEntity player, BlockState state) {
@@ -1326,6 +1588,7 @@ public class ActionExecutor {
             for (int dz = -radius; dz <= radius; dz++) {
                 for (int dy = -2; dy <= 4; dy++) {
                     BlockPos pos = center.add(dx, dy, dz);
+                    if (isProtectedBlock(pos)) continue;
                     BlockState state = world.getBlockState(pos);
                     if (state.isAir()) continue;
                     String id = Registries.BLOCK.getId(state.getBlock()).toString().toLowerCase();

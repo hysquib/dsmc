@@ -36,6 +36,8 @@ export interface SelfState {
   heldItem: string;
   selectedSlot: number;
   currentAction: string;
+  spawnDist?: number;
+  spawnProtected?: boolean;
   effects: StatusEffectInfo[];
 }
 

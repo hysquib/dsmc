@@ -90,10 +90,8 @@ public class DsmcBridgeMod implements ClientModInitializer {
 
     private void onClientStartTick(MinecraftClient client) {
         if (client.player == null || client.world == null || !client.player.isAlive()) return;
-        // Close accidental pause menu on headless Xvfb so KeyboardInput is never blocked
-        if (client.currentScreen instanceof net.minecraft.client.gui.screen.GameMenuScreen) {
-            client.setScreen(null);
-        }
+        // Close any leftover chest/pause/blocking GUI screens so KeyboardInput is never frozen
+        executor.closeBlockingScreens(client);
         executor.tick(client);
         PathHelper.maintainBuoyancy(client);
     }

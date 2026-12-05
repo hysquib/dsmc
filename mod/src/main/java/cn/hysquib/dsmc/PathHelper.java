@@ -2,14 +2,21 @@ package cn.hysquib.dsmc;
 
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.DoorBlock;
+import net.minecraft.block.FenceGateBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
 
 public class PathHelper {
+    private static long lastDoorInteractMs = 0L;
 
     public static boolean isInFluidHazard(ClientPlayerEntity player) {
         return player != null && (player.isTouchingWater() || player.isSubmergedInWater() || player.isInLava());
@@ -78,7 +85,7 @@ public class PathHelper {
 
     /**
      * Steers the player smoothly toward (tx, ty, tz) with reliable obstacle jumping,
-     * water swimming & shore climbing, and basic lava avoidance.
+     * door/gate opening, wall slide deflection, water swimming & shore climbing, and lava avoidance.
      */
     public static void steerTowards(MinecraftClient client, double tx, double ty, double tz, boolean sprint) {
         ClientPlayerEntity player = client.player;
@@ -86,8 +93,23 @@ public class PathHelper {
         if (player == null || world == null) return;
 
         boolean inFluid = isInFluidHazard(player);
+        double dx = tx - player.getX();
+        double dz = tz - player.getZ();
+        float desiredYaw = (float) (MathHelper.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        float yawErr = Math.abs(MathHelper.wrapDegrees(desiredYaw - player.getYaw()));
+
         double lookY = inFluid ? (player.getEyeY() + 0.25) : player.getEyeY();
-        lookAt(player, tx, lookY, tz, 28.0f);
+        lookAt(player, tx, lookY, tz, yawErr > 50.0f ? 45.0f : 30.0f);
+
+        // Anti-overshoot pivot rule: pivot cleanly in place on sharp 90/180 turns instead of sprinting into walls/void
+        if (yawErr > 65.0f && !inFluid) {
+            client.options.forwardKey.setPressed(false);
+            client.options.sprintKey.setPressed(false);
+            client.options.rightKey.setPressed(false);
+            client.options.leftKey.setPressed(false);
+            client.options.jumpKey.setPressed(false);
+            return;
+        }
 
         double rad = Math.toRadians(player.getYaw());
         double fwdX = -Math.sin(rad);
@@ -95,6 +117,11 @@ public class PathHelper {
 
         BlockPos nearAhead = BlockPos.ofFloored(player.getX() + fwdX * 0.65, player.getY(), player.getZ() + fwdZ * 0.65);
         BlockPos farAhead = BlockPos.ofFloored(player.getX() + fwdX * 1.15, player.getY(), player.getZ() + fwdZ * 1.15);
+
+        // Auto-open closed wooden doors and fence gates ahead
+        if (!tryOpenDoorOrGate(client, player, world, nearAhead)) {
+            tryOpenDoorOrGate(client, player, world, nearAhead.up());
+        }
 
         // Basic lava avoidance (unless already in lava, in which case jump & swim out!)
         if (!player.isInLava() && (isLava(world, nearAhead) || isLava(world, nearAhead.down()) || isLava(world, farAhead.down()))) {
@@ -104,7 +131,6 @@ public class PathHelper {
             return;
         }
 
-        client.options.rightKey.setPressed(false);
         client.options.leftKey.setPressed(false);
         client.options.backKey.setPressed(false);
         client.options.forwardKey.setPressed(true);
@@ -115,26 +141,51 @@ public class PathHelper {
             // Always tread water / swim upward and hop onto shoreline blocks
             needJump = true;
         } else if (player.isOnGround()) {
-            // 1. Physics engine directly reports colliding with a step/block/slab/fence
-            if (player.horizontalCollision) {
+            // 1. Proactive look-ahead at 0.65m and 1.15m for jumpable <= 1.25m steps (excludes 1.5m fences/walls!)
+            if (shouldStepJump(world, nearAhead) || shouldStepJump(world, farAhead)) {
                 needJump = true;
             }
-            // 2. Proactive look-ahead at 0.65m and 1.15m for 1-block steps
-            if (!needJump && (shouldStepJump(world, nearAhead) || shouldStepJump(world, farAhead))) {
+            // 2. Target is higher and we're close to a step-up waypoint
+            if (!needJump && ty > player.getY() + 0.45 && Math.hypot(dx, dz) < 1.5 && shouldStepJump(world, nearAhead)) {
                 needJump = true;
             }
-            // 3. Target is higher and we're close to a slope
-            if (!needJump && ty > player.getY() + 0.6 && !world.getBlockState(nearAhead).getCollisionShape(world, nearAhead).isEmpty()) {
+            // 3. Fallback if physics reports collision with a jumpable block (not 1.5m fence/wall/2-high wall)
+            if (!needJump && player.horizontalCollision && shouldStepJump(world, nearAhead)) {
                 needJump = true;
             }
         }
 
+        // Wall/fence slide deflection when blocked by non-jumpable barrier (2-block wall, tree trunk, 1.5m fence)
+        boolean slideWall = !inFluid && player.horizontalCollision && !needJump;
+        client.options.rightKey.setPressed(slideWall);
         client.options.jumpKey.setPressed(needJump);
+    }
+
+    private static boolean tryOpenDoorOrGate(MinecraftClient client, ClientPlayerEntity player, ClientWorld world, BlockPos pos) {
+        BlockState state = world.getBlockState(pos);
+        boolean openable = (state.getBlock() instanceof DoorBlock door && door.getBlockSetType().canOpenByHand() && !state.get(DoorBlock.OPEN))
+                || (state.getBlock() instanceof FenceGateBlock && !state.get(FenceGateBlock.OPEN));
+        if (!openable) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastDoorInteractMs > 600L && client.interactionManager != null) {
+            lastDoorInteractMs = now;
+            Vec3d center = Vec3d.ofCenter(pos);
+            Direction face = Direction.getFacing(
+                    player.getEyePos().x - center.x,
+                    player.getEyePos().y - center.y,
+                    player.getEyePos().z - center.z);
+            client.interactionManager.interactBlock(player, Hand.MAIN_HAND, new BlockHitResult(center, face, pos, false));
+            player.swingHand(Hand.MAIN_HAND);
+        }
+        return true;
     }
 
     private static boolean shouldStepJump(ClientWorld world, BlockPos feetPos) {
         BlockState feetState = world.getBlockState(feetPos);
-        if (feetState.getCollisionShape(world, feetPos).isEmpty()) {
+        VoxelShape feetShape = feetState.getCollisionShape(world, feetPos);
+        if (feetShape.isEmpty() || feetShape.getMax(Direction.Axis.Y) > 1.25) {
             return false;
         }
         BlockState headState = world.getBlockState(feetPos.up());

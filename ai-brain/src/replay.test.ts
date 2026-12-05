@@ -227,10 +227,98 @@ function testSurvivalHintStates(): void {
   const owned = makeWorldState();
   owned.inventory = [{ section: 'main', slot: 0, id: 'minecraft:stone_pickaxe', name: 'Stone Pickaxe', count: 1 }];
   assert.equal(deriveSurvivalHint(owned), null, 'Already owning stone_pickaxe should skip early-game hints');
+
+  // 4. Inside spawn protection -> advise AWAY_SPAWN explore immediately
+  const protectedState = makeWorldState({ spawnDist: 8, spawnProtected: true });
+  assert.ok(deriveSurvivalHint(protectedState)?.includes('AWAY_SPAWN'), 'Spawn-protected state should suggest AWAY_SPAWN');
+}
+
+async function testSpawnProtectionAutoEscape(): Promise<void> {
+  const tmpDir = '/tmp/dsmc-spawn-escape-test';
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  const sentActions: Array<{ id: string; action: string; params: Record<string, unknown> }> = [];
+  let seq = 0;
+  let llmCalls = 0;
+
+  const fakeBridge: BridgeLike = {
+    connect() {},
+    close() {},
+    isConnected: () => true,
+    requestState() {},
+    sendAction(action, params = {}) {
+      const id = `esc-${++seq}`;
+      sentActions.push({ id, action, params });
+      return id;
+    },
+    sendChat() {},
+  };
+
+  const fakeLlm: LlmLike = {
+    async completeJsonWithRaw<T>(_model: string, _messages: ChatMessage[]): Promise<CompletionWithRaw<T> | null> {
+      llmCalls += 1;
+      const parsed = {
+        thought: '采集木头',
+        chat: '',
+        action: 'gather',
+        params: { block: 'log', count: 3 },
+      };
+      return { parsed: parsed as T, rawContent: JSON.stringify(parsed), usage: { cacheHit: 400, cacheMiss: 80, output: 40 } };
+    },
+  };
+
+  const config: AppConfig = {
+    bridgeWsUrl: 'ws://localhost:25580',
+    deepseekApiKey: 'test-key',
+    deepseekBaseUrl: 'https://api.deepseek.com',
+    chatModel: 'deepseek-chat',
+    reasonerModel: 'deepseek-reasoner',
+    botUsername: 'deepseek',
+    botPersona: 'test',
+    decisionIntervalMs: 8000,
+    busyCheckIntervalMs: 25000,
+    plannerIntervalMs: 900000,
+    diaryIntervalMs: 3600000,
+    compressIntervalMs: 7200000,
+    idleSleepMs: 1800000,
+    sessionMaxTurns: 24,
+    chatCooldownMs: 12000,
+    memoryPath: `${tmpDir}/memory.json`,
+  };
+
+  const agent = new AutonomousAgent(config, { bridge: fakeBridge, llm: fakeLlm });
+  agent.handleBridgeMessage(makeWorldState({ spawnDist: 5, spawnProtected: false }));
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(sentActions.length, 1);
+  assert.equal(llmCalls, 1);
+  const gatherId = sentActions[0].id;
+
+  // Receive SPAWN_PROTECTED failure -> should auto-dispatch explore(AWAY_SPAWN, 30) WITHOUT calling LLM!
+  agent.handleBridgeMessage({
+    type: 'action_result',
+    actionId: gatherId,
+    action: 'gather',
+    status: 'failed',
+    detail: 'SPAWN_PROTECTED: Cannot break oak_log at 14, 64, 20 (protected area). Explore AWAY_SPAWN 30+ blocks!',
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(llmCalls, 1, 'SPAWN_PROTECTED auto-escape MUST NOT burn an LLM call!');
+  assert.equal(sentActions.length, 2, 'Should auto-dispatch explore(AWAY_SPAWN)');
+  assert.equal(sentActions[1].action, 'explore');
+  assert.equal(sentActions[1].params.direction, 'AWAY_SPAWN');
+  assert.equal(sentActions[1].params.distance, 30);
+
+  agent.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  console.log('✅ SPAWN PROTECTION AUTO-ESCAPE TEST PASSED!');
 }
 
 testSurvivalHintStates();
-runReplayTest().catch((err) => {
-  console.error('❌ REPLAY TEST FAILED:', err);
-  process.exit(1);
-});
+runReplayTest()
+  .then(() => testSpawnProtectionAutoEscape())
+  .catch((err) => {
+    console.error('❌ REPLAY TEST FAILED:', err);
+    process.exit(1);
+  });

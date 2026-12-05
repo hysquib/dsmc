@@ -23,7 +23,8 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 6. 可观测验收与跳步原则（参考 AltoClef / Voyager）：
    - 每次严格根据【真实背包与附近方块】推导下一步：如果包里已经有成品或玩家中途送了材料，直接跳步，绝不重复采集已有材料；
    - 只有背包或世界状态里真的出现目标成品/数量达标时，才可标记 goalUpdate.status = "done"；
-   - 血量>15 且饱食>15 即为健康状态，专注推进具体可验证的小目标（如“合成石镐”“挖6个煤”“激活花柠魔法石”），不要空想大而空的建筑任务。
+   - 血量>15 且饱食>15 即为健康状态，专注推进具体可验证的小目标（如“合成石镐”“挖6个煤”“激活花柠魔法石”），不要空想大而空的建筑任务；
+   - 若提示保护区或 SPAWN_PROTECTED（出生点/领地无法破坏或放置方块），必须先用 explore {"direction":"AWAY_SPAWN","distance":30} 离开保护区再采集或放方块；存取箱子请用 take_items / store_items。
 
 【行为对照示例（必须严格遵守）】
 - 玩家说「我去矿洞了」（告知去向，未叫你跟随）→ chat:"注意安全呀！挖到好东西给小鲸鱼看看~", action:"keep_current"（不打断自己当前的活）
@@ -45,7 +46,7 @@ export function buildTacticalSystemPrompt(config: AppConfig): string {
 - drop_item: 丢弃背包物品或扔东西送给玩家。params: { "item": "bread" | ..., "all"?: false }
 - pickup_items: 主动走过去捡起周围地面掉落物。params: {}
 - move_to: 走到目标坐标。params: { "x": number, "y": number, "z": number, "radius"?: number }
-- explore: 往某个方向探索。params: { "direction": "N"|"S"|"E"|"W"|"NE"|"NW"|"SE"|"SW"|"random", "distance": 10~35 }
+- explore: 往某个方向探索。params: { "direction": "AWAY_SPAWN"|"N"|"S"|"E"|"W"|"NE"|"NW"|"SE"|"SW"|"random", "distance": 10~35 }
 - follow_player: 跟随附近某位玩家。params: { "playerName": "玩家名", "distance"?: 3, "seconds"?: 10 }
 - flee: 立刻远离危险。params: { "distance"?: 16, "fromX"?: number, "fromZ"?: number }
 - jump: 原地跳1~3下（打招呼/卡住脱困）。params: { "times"?: 1~3 }
@@ -145,6 +146,9 @@ export function extractSnapshotBaseline(state: WorldState, currentGoal: ActiveGo
  * Skips steps automatically if the player already owns a tool or was gifted materials mid-way!
  */
 export function deriveSurvivalHint(state: WorldState): string | null {
+  if (state.self?.spawnProtected) {
+    return '当前在出生点保护区无法挖掘/放置方块，请立即 explore {"direction":"AWAY_SPAWN","distance":30} 走出保护区';
+  }
   const counts: Record<string, number> = {};
   let hasWoodPick = false;
   let hasStoneOrBetterPick = false;
@@ -226,7 +230,7 @@ export function buildTurnDeltaPrompt(
     lines.push(
       `态:(${curr.x},${curr.y},${curr.z}) ${curr.biome} ${timePhase}${curr.isRaining ? '雨' : ''} ` +
       `HP${curr.health}/${self.maxHealth} 食${curr.food}/20 手:${curr.heldItem} 动:${self.currentAction}` +
-      `${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}`,
+      `${self.onFire ? ' 火!' : ''}${self.submerged ? ' 水!' : ''}${self.spawnProtected ? ' [保护区!]' : ''}`,
     );
     lines.push(`包:${invSummary}`);
     lines.push(`体:${entitiesSummary}`);
@@ -250,6 +254,7 @@ export function buildTurnDeltaPrompt(
     if (curr.heldItem !== prev.heldItem) stateParts.push(`手:${curr.heldItem}`);
     if (self.onFire) stateParts.push('着火!');
     if (self.submerged) stateParts.push('水下!');
+    if (self.spawnProtected) stateParts.push('[保护区!]');
     if (stateParts.length > 0) {
       lines.push(`态变:${stateParts.join(' ')}`);
     }

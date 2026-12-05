@@ -85,6 +85,7 @@ export class AutonomousAgent {
   private lastPlanAt = 0;
   private lastChatSentAt = 0;
   private lastReflexAt = 0;
+  private lastSpawnEscapeAt = 0;
   public currentActionBusy = false;
   private consecutiveIdleCount = 0;
   private consecutiveFailureCount = 0;
@@ -486,6 +487,17 @@ export class AutonomousAgent {
       this.notableEventScore += 1;
       this.consecutiveIdleCount = 0;
       this.consecutiveFailureCount = 0;
+    }
+
+    if (!this.isSleeping && ev.detail.includes('SPAWN_PROTECTED') && Date.now() - this.lastSpawnEscapeAt > 20000) {
+      console.log('[Reflex] Spawn protection detected! Auto-exploring 30m AWAY_SPAWN before next LLM call.');
+      this.lastSpawnEscapeAt = Date.now();
+      const escId = this.bridge.sendAction('explore', { direction: 'AWAY_SPAWN', distance: 30 });
+      this.activeActionId = escId;
+      this.activeActionKind = 'tactical';
+      this.currentActionBusy = true;
+      this.memory.addHistory('出生点保护区无法破坏/放置，先自动走出保护区', 'auto:explore(AWAY_SPAWN,30)', escId);
+      return;
     }
 
     if (this.isSleeping) return;
