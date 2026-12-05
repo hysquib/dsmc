@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 
 MC_VERSION = os.environ.get("MC_VERSION", "1.21.1")
-FABRIC_LOADER_VERSION = os.environ.get("FABRIC_LOADER_VERSION", "0.16.10")
+FABRIC_LOADER_VERSION = os.environ.get("FABRIC_LOADER_VERSION", "0.16.14")
 GAME_DIR = Path(os.environ.get("MC_GAME_DIR", "/data/mc"))
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "deepseek").strip() or "deepseek"
 SERVER_HOST = os.environ.get("DSMC_SERVER_HOST", "").strip()
