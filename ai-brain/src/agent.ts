@@ -1,7 +1,7 @@
 import type { AppConfig } from './config.js';
 import { BridgeClient } from './bridgeClient.js';
 import { DeepSeekClient, type ChatMessage, type CompletionWithRaw } from './deepseekClient.js';
-import { DiaryStore } from './diary.js';
+import { DiaryStore, type DiaryFullEntry } from './diary.js';
 import { MemoryStore } from './memory.js';
 import { MetricsTracker } from './metrics.js';
 import {
@@ -27,6 +27,18 @@ import type {
   TacticalDecision,
   WorldState,
 } from './types.js';
+
+export type BotControlState = 'online' | 'rest' | 'offline';
+
+export interface BotTelemetrySnapshot {
+  reportedState: 'online' | 'rest' | 'offline' | 'starting';
+  inWorld: boolean;
+  isSleeping: boolean;
+  currentGoal: string;
+  positionText: string;
+  health: number | null;
+  food: number | null;
+}
 
 const PLAYER_JOIN_RE = /(?:joined the game|加入了游戏|进入游戏|上线了)/i;
 const STALE_SELF_GOAL_MS = 15 * 60 * 1000;
@@ -63,12 +75,14 @@ export class AutonomousAgent {
   public readonly memory: MemoryStore;
   public readonly diary: DiaryStore;
   public readonly metrics: MetricsTracker;
+  public onDiaryWritten?: (entry: DiaryFullEntry) => void;
 
   private latestState: WorldState | null = null;
   private isThinking = false;
   private isPlanning = false;
   private isWritingDiary = false;
   private isCompressing = false;
+  private adminMode: BotControlState = 'online';
 
   // P0: Escape/reflex protection via monotonically increasing decision epoch
   private decisionEpoch = 0;
@@ -135,7 +149,9 @@ export class AutonomousAgent {
       `[Agent] Mode: event-driven + epoch-guarded reflexes + actionId-tracking + ` +
       `true-delta KV(${this.config.sessionMaxTurns}t) + idleSleep(${Math.round(this.config.idleSleepMs / 60000)}m)`,
     );
-    this.bridge.connect();
+    if (this.adminMode !== 'offline') {
+      this.bridge.connect();
+    }
     this.loopTimer = setInterval(() => this.onHeartbeat(), 3000);
   }
 
@@ -144,6 +160,87 @@ export class AutonomousAgent {
     if (this.coalesceTimer) clearTimeout(this.coalesceTimer);
     this.metrics.flushHourlySummary();
     this.bridge.close();
+  }
+
+  public getAdminMode(): BotControlState {
+    return this.adminMode;
+  }
+
+  public getTelemetrySnapshot(): BotTelemetrySnapshot {
+    const inWorld = Boolean(this.latestState?.inWorld && this.latestState?.self);
+    const self = this.latestState?.self;
+    let reportedState: BotTelemetrySnapshot['reportedState'] = 'starting';
+    if (this.adminMode === 'offline') {
+      reportedState = 'offline';
+    } else if (this.adminMode === 'rest' || this.isSleeping) {
+      reportedState = 'rest';
+    } else if (inWorld) {
+      reportedState = 'online';
+    } else {
+      reportedState = 'starting';
+    }
+    const positionText =
+      self?.pos && Number.isFinite(self.pos.x) && Number.isFinite(self.pos.y) && Number.isFinite(self.pos.z)
+        ? `${Math.round(self.pos.x)}, ${Math.round(self.pos.y)}, ${Math.round(self.pos.z)}${self.dimension ? ` (${self.dimension})` : ''}`
+        : '';
+    return {
+      reportedState,
+      inWorld,
+      isSleeping: this.isSleeping || this.adminMode === 'rest',
+      currentGoal: this.memory.data.currentGoal?.title ?? '',
+      positionText,
+      health: self && Number.isFinite(self.health) ? self.health : null,
+      food: self && Number.isFinite(self.food) ? self.food : null,
+    };
+  }
+
+  public async setAdminMode(mode: BotControlState): Promise<void> {
+    if (this.adminMode === mode) {
+      if (mode !== 'offline' && !this.bridge.isConnected()) {
+        this.bridge.connect();
+      }
+      return;
+    }
+
+    const prev = this.adminMode;
+    this.adminMode = mode;
+    console.log(`[AdminControl] Mode transition: ${prev} -> ${mode}`);
+
+    if (mode === 'offline') {
+      this.decisionEpoch += 1;
+      this.isSleeping = true;
+      this.currentActionBusy = false;
+      this.activeActionId = null;
+      this.activeActionKind = 'none';
+      this.pendingEvents.clear();
+      if (this.coalesceTimer) {
+        clearTimeout(this.coalesceTimer);
+        this.coalesceTimer = null;
+      }
+      if (this.bridge.isConnected() && this.latestState?.inWorld) {
+        this.bridge.sendAction('stop', {});
+        this.bridge.sendChat('管理员喊我先下线休息啦，下次上线再一起玩呀~');
+      }
+      if (this.notableEventScore >= 3 && !this.isWritingDiary) {
+        await this.runDiarySummary('before_offline');
+      }
+      this.resetSession('entering admin offline mode');
+      this.latestState = null;
+      this.bridge.close();
+      return;
+    }
+
+    if (mode === 'rest') {
+      this.bridge.connect();
+      await this.enterSleepMode('admin_rest');
+      return;
+    }
+
+    // mode === 'online'
+    this.bridge.connect();
+    if (this.isSleeping) {
+      this.wakeUp('管理员通知上线', 'admin_wake', true);
+    }
   }
 
   public getActiveActionId(): string | null {
@@ -182,9 +279,10 @@ export class AutonomousAgent {
     this.lastBaseline = null;
   }
 
-  private async enterSleepMode(): Promise<void> {
+  private async enterSleepMode(reason: 'idle' | 'admin_rest' = 'idle'): Promise<void> {
     if (this.isSleeping) return;
     this.isSleeping = true;
+    this.decisionEpoch += 1;
     this.currentActionBusy = false;
     this.activeActionId = null;
     this.activeActionKind = 'none';
@@ -195,26 +293,41 @@ export class AutonomousAgent {
     }
 
     if (this.notableEventScore >= 3 && !this.isWritingDiary) {
-      await this.runDiarySummary('before_sleep');
+      await this.runDiarySummary(reason === 'admin_rest' ? 'before_admin_rest' : 'before_sleep');
       if (!this.isCompressing) {
-        await this.runContextCompression('before_sleep');
+        await this.runContextCompression(reason === 'admin_rest' ? 'before_admin_rest' : 'before_sleep');
       }
     }
 
-    this.resetSession('entering sleep mode');
-    this.bridge.sendAction('stop', {});
-    this.bridge.sendChat('呼啊…忙完啦也没人陪小鲸鱼玩，先趴着打个盹，有小伙伴上线再叫我呀~');
-    console.log('[Sleep] No active goal or player interaction for 30m. Entering 0-token sleep mode.');
+    this.resetSession(reason === 'admin_rest' ? 'entering admin rest mode' : 'entering sleep mode');
+    if (this.bridge.isConnected()) {
+      this.bridge.sendAction('stop', {});
+      this.bridge.sendChat(
+        reason === 'admin_rest'
+          ? '收到管理员安排，先乖乖趴着休息省电一会儿，等喊我再继续冒险~'
+          : '呼啊…忙完啦也没人陪小鲸鱼玩，先趴着打个盹，有小伙伴上线再叫我呀~',
+      );
+    }
+    console.log(
+      reason === 'admin_rest'
+        ? '[Sleep] Admin requested rest mode. Entering 0-token rest mode (auto-wake disabled).'
+        : '[Sleep] No active goal or player interaction for 30m. Entering 0-token sleep mode.',
+    );
   }
 
-  private wakeUp(reason: string, category: string): void {
+  private wakeUp(reason: string, category: string, forceAdmin = false): void {
+    if (!forceAdmin && this.adminMode !== 'online') {
+      return;
+    }
     this.lastGoalOrInteractionAt = Date.now();
     this.consecutiveIdleCount = 0;
     if (!this.isSleeping) return;
     this.isSleeping = false;
     this.resetSession('waking up from sleep');
     console.log(`[Sleep] Waking up! Reason: ${reason}`);
-    this.queueEvent(`唤醒:${reason}`, category, 2, true);
+    if (this.bridge.isConnected() && this.latestState?.inWorld) {
+      this.queueEvent(`唤醒:${reason}`, category, 2, true);
+    }
   }
 
   /**
@@ -226,7 +339,7 @@ export class AutonomousAgent {
    * Identical tags merge with counts (e.g. "玩家聊天 x2"), and highest-priority events ALWAYS survive truncation!
    */
   private queueEvent(tag: string, category: string, priority: number, urgent = false): void {
-    if (this.isSleeping) return;
+    if (this.isSleeping || this.adminMode !== 'online') return;
     const existing = this.pendingEvents.get(tag);
     if (existing) {
       existing.count += 1;
@@ -264,7 +377,7 @@ export class AutonomousAgent {
   }
 
   private flushQueuedEvents(): void {
-    if (this.isSleeping || this.isThinking || this.pendingEvents.size === 0) return;
+    if (this.isSleeping || this.adminMode !== 'online' || this.isThinking || this.pendingEvents.size === 0) return;
 
     // Sort by descending priority so danger / direct player shout / failures are NEVER dropped
     const sorted = Array.from(this.pendingEvents.values()).sort((a, b) => b.priority - a.priority);
@@ -604,6 +717,7 @@ export class AutonomousAgent {
   }
 
   private onHeartbeat(): void {
+    if (this.adminMode !== 'online') return;
     if (!this.bridge.isConnected()) return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self || !state.self.alive) return;
@@ -830,6 +944,12 @@ export class AutonomousAgent {
           this.memory.markDiarySaved();
           this.notableEventScore = 0;
           console.log(`[Diary] Saved ${outline.id}: ${outline.title} -> ${outline.file}`);
+          if (this.onDiaryWritten) {
+            const fullEntry = this.diary.getEntryWithContentById(outline.id);
+            if (fullEntry) {
+              this.onDiaryWritten(fullEntry);
+            }
+          }
           return;
         }
       }
@@ -868,7 +988,7 @@ export class AutonomousAgent {
   }
 
   private async runStrategicPlanner(trigger: string, force: boolean): Promise<void> {
-    if (this.isSleeping) return;
+    if (this.isSleeping || this.adminMode !== 'online') return;
     const state = this.latestState;
     if (!state || !state.inWorld || !state.self) return;
     if (this.isPlanning && !force) return;

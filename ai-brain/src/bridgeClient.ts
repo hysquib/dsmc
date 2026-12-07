@@ -15,6 +15,13 @@ export class BridgeClient {
 
   public connect(): void {
     this.closedByUser = false;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.openSocket();
   }
 
@@ -40,13 +47,16 @@ export class BridgeClient {
     });
 
     ws.on('close', () => {
-      console.warn('[Bridge] Connection closed, retrying in 4s...');
       this.ws = null;
+      if (this.closedByUser) return;
+      console.warn('[Bridge] Connection closed, retrying in 4s...');
       this.scheduleReconnect();
     });
 
     ws.on('error', (err) => {
-      console.warn('[Bridge] WebSocket error:', err.message);
+      if (!this.closedByUser) {
+        console.warn('[Bridge] WebSocket error:', err.message);
+      }
     });
   }
 
@@ -91,7 +101,13 @@ export class BridgeClient {
 
   public close(): void {
     this.closedByUser = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
   }
 }

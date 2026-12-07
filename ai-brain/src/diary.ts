@@ -131,4 +131,39 @@ export class DiaryStore {
       return null;
     }
   }
+
+  public getEntryWithContentById(id: string): DiaryFullEntry | null {
+    const upper = id.trim().toUpperCase();
+    const match = this.index.entries.find((e) => e.id.toUpperCase() === upper);
+    if (!match) return null;
+    try {
+      const fullPath = path.join(this.diaryDir, match.file);
+      if (!fs.existsSync(fullPath)) return null;
+      const content = fs.readFileSync(fullPath, 'utf-8').trim();
+      return { ...match, content };
+    } catch (err) {
+      console.warn(`[Diary] Failed to read full diary ${match.id}:`, err);
+      return null;
+    }
+  }
+
+  public listAllEntriesWithContent(): DiaryFullEntry[] {
+    const result: DiaryFullEntry[] = [];
+    for (const outline of this.index.entries) {
+      try {
+        const fullPath = path.join(this.diaryDir, outline.file);
+        if (!fs.existsSync(fullPath)) continue;
+        const content = fs.readFileSync(fullPath, 'utf-8').trim();
+        if (!content) continue;
+        result.push({ ...outline, content });
+      } catch (err) {
+        console.warn(`[Diary] Failed to read diary ${outline.id} for sync:`, err);
+      }
+    }
+    return result;
+  }
+}
+
+export interface DiaryFullEntry extends DiaryOutline {
+  content: string;
 }

@@ -451,6 +451,7 @@ class ClientSupervisor:
         self.mods_dir = Path(args.mods_dir)
         self.prefixes = parse_prefixes(args.protected_prefixes)
         self.bridge_src = Path(args.bridge_src) if args.bridge_src else None
+        self.control_file = Path(args.control_file) if getattr(args, "control_file", None) else None
         self.hash_cache = HashCache()
 
         self._lock = threading.Lock()
@@ -458,8 +459,39 @@ class ClientSupervisor:
         self._last_check_ts = 0.0
         self._connected = True
         self._shutdown_requested = False
+        self._paused_for_offline = False
         self._current_proc: Optional[subprocess.Popen] = None
         self._pending_update: Optional[Tuple[Path, AlignmentDiff]] = None
+
+    def _read_desired_state(self) -> str:
+        if self.control_file is None:
+            return "online"
+        try:
+            if not self.control_file.exists():
+                return "online"
+            raw = self.control_file.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            state = str(data.get("desiredState") or "online").strip().lower()
+            if state in ("online", "rest", "offline"):
+                return state
+        except Exception:
+            pass
+        return "online"
+
+    def _control_watcher_loop(self) -> None:
+        while not self._shutdown_requested:
+            time.sleep(2.0)
+            if self._read_desired_state() == "offline":
+                with self._lock:
+                    proc = self._current_proc
+                    already_paused = self._paused_for_offline
+                    if proc is not None and not already_paused:
+                        self._paused_for_offline = True
+                    else:
+                        proc = None
+                if proc is not None:
+                    log("Remote control requested 'offline'; stopping MC client to release memory...")
+                    terminate_process_group(proc, timeout=self.args.stop_timeout)
 
     def request_shutdown(self, signum: int, _frame: object) -> None:
         log(f"Received signal {signum}; shutting down client...")
@@ -495,7 +527,12 @@ class ClientSupervisor:
 
         now = time.monotonic()
         with self._lock:
-            if self._shutdown_requested or self._check_running or self._pending_update is not None:
+            if (
+                self._shutdown_requested
+                or self._paused_for_offline
+                or self._check_running
+                or self._pending_update is not None
+            ):
                 return
             min_gap = 3.0 if bypass_cooldown else float(self.args.cooldown)
             if self._last_check_ts > 0 and (now - self._last_check_ts) < min_gap:
@@ -569,7 +606,23 @@ class ClientSupervisor:
                 log(f"Startup sync failed: {exc}", err=True)
                 return EXIT_ERROR
 
+        if self.control_file is not None:
+            watcher = threading.Thread(
+                target=self._control_watcher_loop,
+                daemon=True,
+                name="control-state-watcher",
+            )
+            watcher.start()
+
         while not self._shutdown_requested:
+            if self._read_desired_state() == "offline":
+                log(f"Control state is 'offline' ({self.control_file}); MC client paused to save memory.")
+                while not self._shutdown_requested and self._read_desired_state() == "offline":
+                    time.sleep(2.0)
+                if self._shutdown_requested:
+                    return 0
+                log("Control state resumed from 'offline'; starting MC client...")
+
             ensure_bridge_mod(self.mods_dir, self.bridge_src)
             log(f"Launching MC client: {shlex.join(command)}")
 
@@ -585,6 +638,7 @@ class ClientSupervisor:
             with self._lock:
                 self._current_proc = proc
                 self._connected = True
+                self._paused_for_offline = False
 
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -597,11 +651,19 @@ class ClientSupervisor:
                 self._current_proc = None
                 pending = self._pending_update
                 self._pending_update = None
+                paused_for_offline = self._paused_for_offline
+                self._paused_for_offline = False
 
             if self._shutdown_requested:
                 if pending is not None:
                     shutil.rmtree(pending[0], ignore_errors=True)
                 return 0
+
+            if paused_for_offline or self._read_desired_state() == "offline":
+                if pending is not None:
+                    shutil.rmtree(pending[0], ignore_errors=True)
+                log("MC client stopped cleanly for 'offline' mode.")
+                continue
 
             if pending is not None:
                 stage_root, diff = pending
@@ -905,6 +967,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--sync-on-start",
         action="store_true",
         help="Also run an initial mod sync before launching the wrapped command",
+    )
+    p_wrap.add_argument(
+        "--control-file",
+        default=os.environ.get("DSMC_CONTROL_FILE", ""),
+        help="Optional JSON control file (default from DSMC_CONTROL_FILE) with desiredState=online|rest|offline",
     )
     p_wrap.add_argument(
         "command",

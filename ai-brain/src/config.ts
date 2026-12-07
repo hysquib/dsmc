@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 export interface AppConfig {
   bridgeWsUrl: string;
   deepseekApiKey: string;
@@ -15,6 +17,11 @@ export interface AppConfig {
   sessionMaxTurns: number;
   chatCooldownMs: number;
   memoryPath: string;
+  mcAuthUrl?: string;
+  dsmcBotSecret?: string;
+  botId?: string;
+  mcAuthPollIntervalMs?: number;
+  controlStatePath?: string;
 }
 
 const DEFAULT_PERSONA =
@@ -27,6 +34,11 @@ export function loadConfig(): AppConfig {
   if (!apiKey) {
     console.warn('[Config] WARNING: DEEPSEEK_API_KEY is empty! Set it in .env before running.');
   }
+
+  const memoryPath = process.env.MEMORY_PATH || '/data/memory/memory.json';
+  const controlStatePath =
+    (process.env.DSMC_CONTROL_FILE || '').trim() ||
+    path.join(path.dirname(memoryPath), 'control_state.json');
 
   return {
     bridgeWsUrl: process.env.BRIDGE_WS_URL || 'ws://mc-client:25580',
@@ -44,7 +56,12 @@ export function loadConfig(): AppConfig {
     idleSleepMs: parseIntEnv('IDLE_SLEEP_MS', 1800000),
     sessionMaxTurns: parseIntEnv('SESSION_MAX_TURNS', 24),
     chatCooldownMs: parseIntEnv('CHAT_COOLDOWN_MS', 12000),
-    memoryPath: process.env.MEMORY_PATH || '/data/memory/memory.json',
+    memoryPath,
+    mcAuthUrl: (process.env.MC_AUTH_URL || '').trim().replace(/\/+$/, ''),
+    dsmcBotSecret: (process.env.DSMC_BOT_SECRET || '').trim(),
+    botId: (process.env.DSMC_BOT_ID || 'dafeiyu').trim() || 'dafeiyu',
+    mcAuthPollIntervalMs: Math.max(5000, parseIntEnv('MC_AUTH_POLL_INTERVAL_MS', 30000)),
+    controlStatePath,
   };
 }
 

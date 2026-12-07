@@ -17,10 +17,12 @@ services:
       - USE_CHINA_MIRROR=${USE_CHINA_MIRROR:-true}
       - MC_JAVA_XMS=${MC_JAVA_XMS:-384M}
       - MC_JAVA_XMX=${MC_JAVA_XMX:-1024M}
+      - DSMC_CONTROL_FILE=/data/memory/control_state.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - mc-data:/data/mc
+      - ai-memory:/data/memory:ro
     mem_limit: 1536m
     memswap_limit: 3072m
     logging:
@@ -54,6 +56,11 @@ services:
       - SESSION_MAX_TURNS=${SESSION_MAX_TURNS:-24}
       - CHAT_COOLDOWN_MS=${CHAT_COOLDOWN_MS:-12000}
       - MEMORY_PATH=/data/memory/memory.json
+      - DSMC_CONTROL_FILE=/data/memory/control_state.json
+      - MC_AUTH_URL=${MC_AUTH_URL:-}
+      - DSMC_BOT_SECRET=${DSMC_BOT_SECRET:-}
+      - DSMC_BOT_ID=${DSMC_BOT_ID:-dafeiyu}
+      - MC_AUTH_POLL_INTERVAL_MS=${MC_AUTH_POLL_INTERVAL_MS:-30000}
     volumes:
       - ai-memory:/data/memory
     mem_limit: 256m
